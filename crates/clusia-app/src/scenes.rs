@@ -20,11 +20,11 @@ use clusia_protocol::{
 use crate::args::Scene;
 use crate::bridge::{
     CallsTell, CockpitTell, DiagramsTell, FunctionsTell, Model, Outbox, ProbeState,
-    RevalidationTell, Tell, TestsTell,
+    RevalidationTell, SystemAskKind, SystemTell, Tell, TestsTell,
 };
 use crate::clock::Clock;
 use crate::fixture;
-use crate::fixture::{DemoCockpit, DemoFunctions, DemoTests};
+use crate::fixture::{DemoCockpit, DemoFunctions, DemoSystem, DemoTests};
 use crate::nav::{Nav, Section};
 use crate::review_state::{
     CameraPose, DiffMode, EditTarget, Editor, KeywordsUi, Modal, Phase, Ready, RevalView,
@@ -39,6 +39,7 @@ use crate::screens::review::diagrams::keywords::render::{focus_pose, view_pose};
 use crate::screens::review::story::{self, StoryStage};
 use crate::screens::review::tests_tab::cockpit::{CockpitModal, CockpitModel, CockpitModels};
 use crate::screens::review::tests_tab::functions::{DriverModal, FunctionsModels};
+use crate::screens::review::tests_tab::system::{SystemModels, system_key};
 use crate::screens::review::tests_tab::{SubTab, TestMachine, TestsModels};
 use crate::ui::code_select::{At, CodeLine, CodeSelection};
 use crate::ui::composer::popover::{PopoverKind, Popovers};
@@ -537,6 +538,8 @@ fn tests_state(scene: Scene) -> Option<DemoTests> {
         | Scene::CockpitBench
         | Scene::CockpitApprove
         | Scene::CockpitMain => DemoTests::Functions,
+        Scene::SystemIdle | Scene::SystemRunning | Scene::SystemUnhealthy => DemoTests::System,
+        Scene::SystemSetup => DemoTests::SystemSetup,
         Scene::ConfigTests => DemoTests::Config,
         _ => return None,
     })
@@ -594,7 +597,11 @@ fn functions_state(scene: Scene) -> Option<DemoFunctions> {
         | Scene::CockpitScenario
         | Scene::CockpitBench
         | Scene::CockpitApprove
-        | Scene::CockpitMain => DemoFunctions::Mockup,
+        | Scene::CockpitMain
+        | Scene::SystemIdle
+        | Scene::SystemRunning
+        | Scene::SystemUnhealthy
+        | Scene::SystemSetup => DemoFunctions::Mockup,
         Scene::TestsFunctionsRunning => DemoFunctions::Running,
         Scene::TestsFunctionsStale => DemoFunctions::Stale,
         Scene::TestsFunctionsDriver => DemoFunctions::Driver,
@@ -764,6 +771,71 @@ fn put_cockpit(world: &mut World, pr: &PrRef, now: i64, state: DemoCockpit) {
             .unwrap_or_default();
         model.modal = Some(CockpitModal::PrepareMain { checked });
     }
+}
+
+/// The demo system a scene shows on the System sub-tab.
+fn system_state(scene: Scene) -> Option<DemoSystem> {
+    Some(match scene {
+        Scene::SystemIdle => DemoSystem::Idle,
+        Scene::SystemRunning => DemoSystem::Running,
+        Scene::SystemUnhealthy => DemoSystem::Unhealthy,
+        Scene::SystemSetup => DemoSystem::Setup,
+        _ => return None,
+    })
+}
+
+/// Fills the system model of `pr` with what the daemon would answer for `state`, asked at the
+/// review's head and the key of its tests, so the sub-tab sends nothing. Running and Unhealthy
+/// also stage the log tab and its tail; Setup opens the setup plan to start the system.
+fn put_system(world: &mut World, pr: &PrRef, now: i64, state: DemoSystem) {
+    let head = world.resource::<ReviewTabs>().0[pr]
+        .ready()
+        .map(|r| r.view.review.head_sha.clone());
+    let key = {
+        let mut tests = world.resource_mut::<TestsModels>();
+        let model = tests.0.entry(pr.clone()).or_default();
+        model.sub = SubTab::System;
+        model.last_sub = SubTab::Functions;
+        if state == DemoSystem::Setup {
+            model.open_system_plan();
+        }
+        model.view.as_ref().map(system_key)
+    };
+    if state == DemoSystem::Setup
+        && let Some(tab) = world.resource_mut::<ReviewTabs>().0.get_mut(pr)
+    {
+        tab.ui.modal = Some(Modal::TestSetup);
+    }
+    let mut models = world.resource_mut::<SystemModels>();
+    let model = models.0.entry(pr.clone()).or_default();
+    model.asked = true;
+    model.asked_head = head;
+    model.asked_key = key;
+    model.apply(&SystemTell::Loaded {
+        pr: pr.clone(),
+        kind: SystemAskKind::Load,
+        view: Box::new(fixture::demo_system(now, state)),
+    });
+    let process = match state {
+        DemoSystem::Running => {
+            model.selected_endpoint = Some("POST /oauth/token".into());
+            "start"
+        }
+        DemoSystem::Unhealthy => "service:postgres",
+        DemoSystem::Idle | DemoSystem::Setup => return,
+    };
+    model.follow = true;
+    model.log_tab = Some(process.into());
+    if state == DemoSystem::Unhealthy {
+        model.failure_seen = Some(process.into());
+    }
+    // A tail is taken only while its read is in flight for this run.
+    let run = model.run_gen;
+    model.logs.entry(process.into()).or_default().asked = Some(run);
+    model.apply(&SystemTell::Tail {
+        pr: pr.clone(),
+        tail: Box::new(fixture::demo_system_logs(process)),
+    });
 }
 
 /// What Config › Tests shows once the machine has answered the two asks it makes on entry.
@@ -1030,7 +1102,11 @@ pub fn stage(world: &mut World, scene: Scene) {
         | Scene::CockpitScenario
         | Scene::CockpitBench
         | Scene::CockpitApprove
-        | Scene::CockpitMain => {
+        | Scene::CockpitMain
+        | Scene::SystemIdle
+        | Scene::SystemRunning
+        | Scene::SystemUnhealthy
+        | Scene::SystemSetup => {
             ui.section = ReviewSection::Tests;
             if scene == Scene::TestsFunctionsDriver {
                 ui.modal = Some(Modal::DriverCode);
@@ -1080,6 +1156,9 @@ pub fn stage(world: &mut World, scene: Scene) {
         }
         if let Some(state) = cockpit_state(scene) {
             put_cockpit(world, &pr, now, state);
+        }
+        if let Some(state) = system_state(scene) {
+            put_system(world, &pr, now, state);
         }
     }
     if scene.diff_view().is_some() {
@@ -1433,7 +1512,11 @@ mod tests {
                 | Scene::CockpitScenario
                 | Scene::CockpitBench
                 | Scene::CockpitApprove
-                | Scene::CockpitMain => {
+                | Scene::CockpitMain
+                | Scene::SystemIdle
+                | Scene::SystemRunning
+                | Scene::SystemUnhealthy
+                | Scene::SystemSetup => {
                     assert_eq!(tab.ui.section, ReviewSection::Tests, "{scene:?}");
                 }
                 Scene::DiffStory
@@ -1728,7 +1811,7 @@ mod tests {
         }
     }
 
-    const TESTS_SCENES: [Scene; 20] = [
+    const TESTS_SCENES: [Scene; 24] = [
         Scene::TestsEmpty,
         Scene::TestsGenerating,
         Scene::TestsAuto,
@@ -1749,6 +1832,10 @@ mod tests {
         Scene::CockpitBench,
         Scene::CockpitApprove,
         Scene::CockpitMain,
+        Scene::SystemIdle,
+        Scene::SystemRunning,
+        Scene::SystemUnhealthy,
+        Scene::SystemSetup,
     ];
 
     /// The asks a cockpit scene records must be those of opening the review on a plain
@@ -2154,6 +2241,156 @@ mod tests {
         );
         let asks = cockpit_asks(&mut app);
         assert!(asks.is_empty(), "{asks:?}");
+    }
+
+    /// The asks a system scene records beyond those of opening the review on a plain Tests
+    /// sub-tab scene: any ask of the system is new and fails.
+    fn system_asks(app: &mut App) -> Vec<Ask> {
+        let mut base = staged(Scene::TestsFunctions);
+        let base = testing::recorded(&mut base);
+        testing::recorded(app)
+            .into_iter()
+            .filter(|ask| !base.contains(ask))
+            .collect()
+    }
+
+    const SYSTEM_SCENES: [Scene; 4] = [
+        Scene::SystemIdle,
+        Scene::SystemRunning,
+        Scene::SystemUnhealthy,
+        Scene::SystemSetup,
+    ];
+
+    #[test]
+    fn the_idle_system_scene_is_the_mockup() {
+        let mut app = staged(Scene::SystemIdle);
+        let pr = fixture::demo_pr();
+        assert_eq!(
+            app.world().resource::<TestsModels>().0[&pr].sub,
+            SubTab::System
+        );
+        shows_all(
+            &mut app,
+            Scene::SystemIdle,
+            &[
+                "Not started",
+                "FROM THE RECIPE",
+                "cargo run -q --bin auth-api -- --port 8080",
+                "api 8080 · admin 9090",
+                "Outbound network",
+                "off for this review",
+                "▶ Start the system",
+                "Where to test",
+                "/oauth/token",
+                "start the system to send",
+                "Logs",
+            ],
+        );
+        assert!(!testing::shows(&mut app, "Copy curl"));
+        let asks = system_asks(&mut app);
+        assert!(asks.is_empty(), "{asks:?}");
+    }
+
+    #[test]
+    fn the_running_system_scene_is_the_mockup() {
+        let mut app = staged(Scene::SystemRunning);
+        shows_all(
+            &mut app,
+            Scene::SystemRunning,
+            &[
+                "Running",
+                "healthy · up 2 min",
+                "PORTS · 127.0.0.1 ONLY",
+                "http://127.0.0.1:49152/",
+                "http://127.0.0.1:49153/admin",
+                "SERVICES",
+                "postgres",
+                "■ Stop",
+                "Restart",
+                "Stops when the review closes or Clúsia quits.",
+                "Where to test",
+                "Copy curl",
+                "Send",
+                "200 OK",
+                "Follow",
+                "Copy",
+                "listening on 0.0.0.0:8080",
+            ],
+        );
+        assert!(!testing::shows(&mut app, "▶ Start the system"));
+        assert!(!testing::shows(&mut app, "Ask Claude Code why"));
+        let asks = system_asks(&mut app);
+        assert!(asks.is_empty(), "{asks:?}");
+    }
+
+    #[test]
+    fn the_unhealthy_system_scene_is_the_failure_board() {
+        let mut app = staged(Scene::SystemUnhealthy);
+        shows_all(
+            &mut app,
+            Scene::SystemUnhealthy,
+            &[
+                "Unhealthy",
+                "WHAT RAN",
+                "docker compose -p clusia-clusia-123 up -d postgres",
+                "Ask Claude Code why",
+                "Edit recipe",
+                "Send anyway",
+                "postgres exited with code 1",
+            ],
+        );
+        let asks = system_asks(&mut app);
+        assert!(asks.is_empty(), "{asks:?}");
+    }
+
+    #[test]
+    fn the_setup_system_scene_opens_the_plan_in_system_mode() {
+        let mut app = staged(Scene::SystemSetup);
+        assert!(modal_shown(&mut app, Modal::TestSetup));
+        shows_all(
+            &mut app,
+            Scene::SystemSetup,
+            &[
+                "Start the system for #123",
+                "SYSTEM · IN THE CONTAINER",
+                "Variables",
+                "(fake · edit in the recipe)",
+                "Outbound network",
+                "Cancel",
+                "Approve",
+                "Approve and start",
+            ],
+        );
+        let asks = system_asks(&mut app);
+        assert!(asks.is_empty(), "{asks:?}");
+    }
+
+    #[test]
+    fn the_system_scenes_start_nothing_and_spin_nothing() {
+        for scene in SYSTEM_SCENES {
+            let mut app = staged(scene);
+            let writes: Vec<String> = testing::recorded(&mut app)
+                .into_iter()
+                .map(|a| format!("{a:?}"))
+                .filter(|a| {
+                    [
+                        "StartSystem",
+                        "StopSystem",
+                        "RestartSystem",
+                        "SetSystemNetwork",
+                        "SendEndpoint",
+                        "WriteEndpoints",
+                        "FixSystem",
+                        "PrepareTests",
+                        "GetSystem",
+                    ]
+                    .iter()
+                    .any(|word| a.contains(word))
+                })
+                .collect();
+            assert!(writes.is_empty(), "{scene:?} asked {writes:?}");
+            assert_eq!(testing::count::<Spinner>(&mut app), 0, "{scene:?}");
+        }
     }
 
     #[test]
