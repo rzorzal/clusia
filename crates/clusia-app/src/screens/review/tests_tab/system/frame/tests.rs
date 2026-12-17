@@ -32,6 +32,15 @@ fn the_system_sub_tab_is_third_and_draws_two_columns() {
 }
 
 #[test]
+fn the_logs_card_keeps_a_few_lines_when_the_endpoints_take_the_column() {
+    let (mut app, pr) = system_app(DemoSystem::Running);
+    let card = testing::find::<SystemLogsCard>(&mut app, |c| c.0 == pr);
+    let node = app.world().get::<Node>(card).unwrap();
+    assert_eq!(node.min_height, px(LOGS_MIN_HEIGHT));
+    assert_eq!(node.flex_shrink, 0.0);
+}
+
+#[test]
 fn a_recipe_without_a_system_says_so_in_one_card() {
     let mut view = demo_system(NOW, DemoSystem::Idle);
     view.support = SystemSupport::NoSystem;

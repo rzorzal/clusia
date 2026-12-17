@@ -138,7 +138,7 @@ fn every_state_has_its_status_parts() {
     assert_eq!(unhealthy.dot, Dot::Amber);
     assert_eq!(
         unhealthy.line.as_deref(),
-        Some(format!("postgres exited · code 1 {STILL_RUNNING}").as_str())
+        Some(format!("postgres exited · code 1. {STILL_RUNNING}").as_str())
     );
     assert_eq!(unhealthy.services[0].dot, Dot::Orange);
     assert_eq!(unhealthy.services[0].text, "exited · code 1");

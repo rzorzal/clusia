@@ -224,10 +224,14 @@ fn state_line(view: &SystemView) -> Option<String> {
                 }
                 (None, None) => String::new(),
             };
+            let first = first.trim_end();
             if first.is_empty() {
                 STILL_RUNNING.to_string()
-            } else {
+            } else if first.ends_with(['.', '!', '?']) {
                 format!("{first} {STILL_RUNNING}")
+            } else {
+                // A failure message from the daemon is a phrase, not a sentence.
+                format!("{first}. {STILL_RUNNING}")
             }
         }
         SystemState::NotStarted | SystemState::Stopped { .. } => IDLE_TEXT.to_string(),

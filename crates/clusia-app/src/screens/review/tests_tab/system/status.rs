@@ -395,10 +395,14 @@ fn draw_buttons(c: &mut Spawner, fonts: &UiFonts, pr: &PrRef, v: &StatusView) {
                     button(fonts, START, Variant::Primary),
                     SystemStart(pr.clone()),
                     observe(on_start),
-                ));
+                ))
+                .entry::<Node>()
+                .and_modify(wide);
             }
             StartGate::Disabled => {
-                col.spawn(disabled_button(fonts, START));
+                col.spawn(disabled_button(fonts, START))
+                    .entry::<Node>()
+                    .and_modify(wide);
             }
         });
     }
@@ -438,6 +442,11 @@ fn draw_buttons(c: &mut Spawner, fonts: &UiFonts, pr: &PrRef, v: &StatusView) {
             None => {}
         }
     });
+}
+
+/// A button keeps its content width on its own; Start takes the card's width.
+fn wide(mut node: Mut<Node>) {
+    node.align_self = AlignSelf::Stretch;
 }
 
 fn code_pane(p: &mut Spawner, fonts: &UiFonts, lines: &str) {

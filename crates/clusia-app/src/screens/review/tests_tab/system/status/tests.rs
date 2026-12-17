@@ -21,6 +21,14 @@ fn modal(app: &App, pr: &PrRef) -> Option<Modal> {
 }
 
 #[test]
+fn start_takes_the_cards_width() {
+    let (mut app, pr) = system_app(DemoSystem::Idle);
+    let start = testing::find::<SystemStart>(&mut app, |s| s.0 == pr);
+    let node = app.world().get::<Node>(start).unwrap();
+    assert_eq!(node.align_self, AlignSelf::Stretch);
+}
+
+#[test]
 fn an_idle_system_starts_with_the_recipe_it_drew() {
     let (mut app, pr) = system_app(DemoSystem::Idle);
     assert!(testing::shows(&mut app, "▶ Start the system"));

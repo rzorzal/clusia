@@ -22,6 +22,9 @@ pub(super) type Spawner<'a> = ChildSpawnerCommands<'a>;
 /// What the body says while the daemon cannot be reached and no system is held.
 pub const OFFLINE: &str = "Clúsia's daemon isn't running";
 pub const LOADING: &str = "Loading the system…";
+/// The logs card never shrinks below a few lines: when the endpoints take the column, the
+/// column scrolls instead.
+pub const LOGS_MIN_HEIGHT: f32 = 200.0;
 
 /// The root of the System sub-tab under the Tests body.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -107,7 +110,8 @@ fn draw_columns(p: &mut Spawner, pr: &PrRef) {
             right.spawn((
                 card(Node {
                     flex_grow: 1.0,
-                    min_height: px(0),
+                    flex_shrink: 0.0,
+                    min_height: px(LOGS_MIN_HEIGHT),
                     ..card_node()
                 }),
                 SystemLogsCard(pr.clone()),
