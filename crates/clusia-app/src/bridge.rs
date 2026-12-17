@@ -99,6 +99,13 @@ pub enum Ask {
     },
     /// After `Tell::Lost`: connect again.
     Reconnect,
+    /// Name a local branch for review (`AddLocalReview`), then show it: `Show` with its review,
+    /// or a warning saying why not.
+    OpenLocal {
+        path: String,
+        branch: String,
+        base: Option<String>,
+    },
     /// Worker connection: the cache first (`OpenedFromCache`), then `OpenReview` and
     /// `GetWhatsNew` (`Opened` or `OpenFailed`).
     OpenReview(PrRef),
@@ -1616,7 +1623,7 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
         | Ask::GetStoryVersion { .. }
         | Ask::GetCalls { .. }
         | Ask::FindFunction { .. } => {}
-        Ask::WriteStory(_) | Ask::RewriteStory(_) | Ask::StopStory(_) => {
+        Ask::WriteStory(_) | Ask::RewriteStory(_) | Ask::StopStory(_) | Ask::OpenLocal { .. } => {
             teller.send(Tell::Notice {
                 text: "Not connected to clusiad — not sent".into(),
                 warning: true,
@@ -2164,6 +2171,22 @@ async fn answer(
         }
         Ask::OpenInEditor { path, line } => {
             notify(client, teller, Command::OpenInEditor { path, line }, "").await?;
+        }
+        Ask::OpenLocal { path, branch, base } => {
+            match client
+                .request(Command::AddLocalReview { path, branch, base })
+                .await
+            {
+                Ok(Reply::Local(entry)) => {
+                    teller.send(Tell::Show(WindowTarget::Review { pr: entry.pr }));
+                }
+                Ok(_) => {}
+                Err(ClientError::Server(e)) => teller.send(Tell::Notice {
+                    text: e.message,
+                    warning: true,
+                }),
+                Err(e) => return Err(lost(e)),
+            }
         }
         Ask::Reconnect => {}
         ask if on_worker(&ask) => {
@@ -4202,6 +4225,10 @@ pub(crate) fn demo_answers(
             Ask::SetGiphyKey(_) => model.snapshot.giphy_key = GiphyKey::Set,
             Ask::ClearGiphyKey => model.snapshot.giphy_key = GiphyKey::Missing,
             Ask::OpenReview(pr) => tells.extend(demo_open(pr, now)),
+            Ask::OpenLocal { .. } => tells.push(Tell::Notice {
+                text: DEMO_NOT_SENT.into(),
+                warning: true,
+            }),
             Ask::LoadConversation(pr) if pr == fixture::demo_pr() => {
                 if let Some(conversation) = fixture::demo_review(now).0.conversation {
                     tells.push(Tell::Conversation { pr, conversation });

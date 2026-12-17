@@ -1,5 +1,8 @@
 //! The `+` palette (mockup `OpenPR.png`): open any pull request by URL, `owner/repo#n` or a
-//! title from the lists, saved reviews and open tabs.
+//! title from the lists, saved reviews and open tabs; or review a local branch by typing a
+//! repository path and the branch (`~/Repos/widgets feature/login`, `… main...feature/login`).
+
+use std::fmt;
 
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::input::ButtonInput;
@@ -13,7 +16,7 @@ use clusia_core::PrRef;
 use clusia_protocol::WindowTarget;
 use clusia_view::lists::is_saved;
 
-use crate::bridge::Model;
+use crate::bridge::{Ask, Asks, Model};
 use crate::fonts::UiFonts;
 use crate::nav::{Nav, NavSystems, pr_title};
 use crate::screens::review::agent::permission::PermissionModal;
@@ -35,9 +38,59 @@ pub struct Palette {
     pub cursor: usize,
 }
 
+/// A local branch to review, as typed: the repository's path and the branch, with the base
+/// when one is named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPick {
+    pub path: String,
+    pub branch: String,
+    pub base: Option<String>,
+}
+
+/// `<path> <branch>` or `<path> <base>...<branch>`, where the path starts with `/` or `~`
+/// (`~` is `home`). Paths with spaces are not understood here; `clusia open --branch` takes them.
+pub fn parse_branch_pick(query: &str, home: Option<&str>) -> Option<BranchPick> {
+    let mut words = query.split_whitespace();
+    let (path, spec) = (words.next()?, words.next()?);
+    if words.next().is_some() {
+        return None;
+    }
+    let path = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
+        Some(_) => return None,
+        None if path.starts_with('/') => path.to_string(),
+        None => return None,
+    };
+    let (base, branch) = match spec.split_once("...") {
+        Some((base, branch)) => (Some(base.to_string()), branch.to_string()),
+        None => (None, spec.to_string()),
+    };
+    let fine = |name: &str| !name.is_empty() && !name.starts_with('-');
+    if !fine(&branch) || base.as_deref().is_some_and(|b| !fine(b)) {
+        return None;
+    }
+    Some(BranchPick { path, branch, base })
+}
+
+/// What a palette row opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Pr(PrRef),
+    Branch(BranchPick),
+}
+
+impl fmt::Display for PaletteTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pr(pr) => write!(f, "{pr}"),
+            Self::Branch(pick) => write!(f, "{}", pick.branch),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteRow {
-    pub pr: PrRef,
+    pub target: PaletteTarget,
     /// Empty when no list knows the pull request yet.
     pub title: String,
     pub note: &'static str,
@@ -47,10 +100,23 @@ pub fn palette_matches(snap: &Snapshot, nav: &Nav, query: &str) -> Vec<PaletteRo
     let q = query.trim();
     let needle = q.to_lowercase();
     let mut rows: Vec<PaletteRow> = Vec::new();
+    let home = std::env::var("HOME").ok();
+    if let Some(pick) = parse_branch_pick(q, home.as_deref()) {
+        let base = pick.base.as_deref().unwrap_or("the default branch");
+        rows.push(PaletteRow {
+            title: format!(
+                "{} compared with {base} in {} — nothing is sent to GitHub",
+                pick.branch, pick.path
+            ),
+            target: PaletteTarget::Branch(pick),
+            note: "local branch",
+        });
+        return rows;
+    }
     if let Ok(pr) = q.parse::<PrRef>() {
         rows.push(PaletteRow {
             title: pr_title(snap, &pr).unwrap_or("").to_string(),
-            pr,
+            target: PaletteTarget::Pr(pr),
             note: "open",
         });
     }
@@ -75,7 +141,10 @@ pub fn palette_matches(snap: &Snapshot, nav: &Nav, query: &str) -> Vec<PaletteRo
         if rows.len() >= MAX_ROWS {
             break;
         }
-        if rows.iter().any(|r| &r.pr == pr) {
+        if rows
+            .iter()
+            .any(|r| matches!(&r.target, PaletteTarget::Pr(p) if p == pr))
+        {
             continue;
         }
         let hit = needle.is_empty()
@@ -83,7 +152,7 @@ pub fn palette_matches(snap: &Snapshot, nav: &Nav, query: &str) -> Vec<PaletteRo
             || pr.to_string().to_lowercase().contains(&needle);
         if hit {
             rows.push(PaletteRow {
-                pr: pr.clone(),
+                target: PaletteTarget::Pr(pr.clone()),
                 title: title.to_string(),
                 note,
             });
@@ -103,7 +172,7 @@ pub struct PaletteHint;
 pub struct PaletteField;
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
-pub struct PaletteRowButton(pub PrRef);
+pub struct PaletteRowButton(pub PaletteTarget);
 
 #[derive(Component)]
 struct RowsPart {
@@ -123,8 +192,16 @@ impl Plugin for OpenPrPlugin {
     }
 }
 
-fn open_row(palette: &mut Palette, nav: &mut Nav, pr: &PrRef) {
-    nav.go(&WindowTarget::Review { pr: pr.clone() });
+fn open_row(palette: &mut Palette, nav: &mut Nav, asks: &mut Asks, target: &PaletteTarget) {
+    match target {
+        PaletteTarget::Pr(pr) => nav.go(&WindowTarget::Review { pr: pr.clone() }),
+        // The daemon names the branch's review; the window then shows it like any other.
+        PaletteTarget::Branch(pick) => asks.send(Ask::OpenLocal {
+            path: pick.path.clone(),
+            branch: pick.branch.clone(),
+            base: pick.base.clone(),
+        }),
+    }
     *palette = Palette::default();
 }
 
@@ -268,6 +345,7 @@ pub(crate) fn palette_keys(
     modals: Query<(), With<PermissionModal>>,
     mut palette: ResMut<Palette>,
     mut nav: ResMut<Nav>,
+    mut asks: ResMut<Asks>,
 ) {
     // Keys typed into an input method's composition are not commands.
     if !palette.open || fields.iter().any(EditableText::is_composing) || !modals.is_empty() {
@@ -288,7 +366,7 @@ pub(crate) fn palette_keys(
     if keys.just_pressed(KeyCode::Enter)
         && let Some(row) = rows.get(palette.cursor.min(last))
     {
-        open_row(&mut palette, &mut nav, &row.pr);
+        open_row(&mut palette, &mut nav, &mut asks, &row.target);
     }
 }
 
@@ -325,9 +403,9 @@ fn rows_list(
 ) {
     if rows.is_empty() {
         let message = if empty_query {
-            "Nothing in your lists yet. Paste a pull request URL or owner/repo#n."
+            "Nothing in your lists yet. Paste a pull request URL or owner/repo#n, or type a repository path and a branch to review it locally."
         } else {
-            "No matches. Paste a pull request URL or owner/repo#n."
+            "No matches. Paste a pull request URL or owner/repo#n, or type a repository path and a branch."
         };
         p.spawn(Node {
             padding: UiRect::axes(px(18), px(10)),
@@ -354,7 +432,7 @@ fn rows_list(
             BackgroundColor::default(),
             Fill(if on { Swatch::Selected } else { Swatch::Clear }),
             HoverFill(if on { Swatch::Selected } else { Swatch::Hover }),
-            PaletteRowButton(row.pr.clone()),
+            PaletteRowButton(row.target.clone()),
             observe(on_row),
         ))
         .with_children(|r| {
@@ -366,7 +444,7 @@ fn rows_list(
                 },
                 children![wrapped_text(
                     fonts,
-                    row.pr.to_string(),
+                    row.target.to_string(),
                     Type::MONO.ink(Swatch::Fg)
                 )],
             ));
@@ -395,9 +473,10 @@ fn on_row(
     rows: Query<&PaletteRowButton>,
     mut palette: ResMut<Palette>,
     mut nav: ResMut<Nav>,
+    mut asks: ResMut<Asks>,
 ) {
-    if let Ok(PaletteRowButton(pr)) = rows.get(activate.entity) {
-        open_row(&mut palette, &mut nav, pr);
+    if let Ok(PaletteRowButton(target)) = rows.get(activate.entity) {
+        open_row(&mut palette, &mut nav, &mut asks, target);
     }
 }
 
@@ -420,7 +499,7 @@ mod tests {
         });
         palette_matches(&snap, &nav, query)
             .into_iter()
-            .map(|r| (r.pr.to_string(), r.title, r.note))
+            .map(|r| (r.target.to_string(), r.title, r.note))
             .collect()
     }
 
@@ -532,13 +611,89 @@ mod tests {
         assert!(!app.world().resource::<Palette>().open);
         app.world_mut().resource_mut::<Palette>().open = true;
         testing::settle(&mut app);
-        let row = testing::find::<PaletteRowButton>(&mut app, |r| r.0 == pr("rzorzal/clusia#98"));
+        let row = testing::find::<PaletteRowButton>(&mut app, |r| {
+            r.0 == PaletteTarget::Pr(pr("rzorzal/clusia#98"))
+        });
         testing::activate(&mut app, row);
         assert_eq!(
             app.world().resource::<Nav>().screen,
             Screen::Review(pr("rzorzal/clusia#98"))
         );
         assert!(!app.world().resource::<Palette>().open);
+    }
+
+    #[test]
+    fn a_path_and_a_branch_make_a_local_branch_row() {
+        let pick = |q: &str| parse_branch_pick(q, Some("/Users/octo"));
+        assert_eq!(
+            pick("~/Repos/widgets feature/login"),
+            Some(BranchPick {
+                path: "/Users/octo/Repos/widgets".into(),
+                branch: "feature/login".into(),
+                base: None,
+            })
+        );
+        assert_eq!(
+            pick(" /srv/widgets  origin/main...fix "),
+            Some(BranchPick {
+                path: "/srv/widgets".into(),
+                branch: "fix".into(),
+                base: Some("origin/main".into()),
+            })
+        );
+        for not_one in [
+            "",
+            "acme/widgets#7",
+            "widgets fix",
+            "~octo/widgets fix",
+            "~/widgets",
+            "~/widgets fix extra",
+            "~/widgets -fix",
+            "~/widgets main...",
+            "~/widgets ...fix",
+        ] {
+            assert_eq!(pick(not_one), None, "{not_one:?}");
+        }
+        assert_eq!(parse_branch_pick("~/widgets fix", None), None, "no home");
+        let r = rows("/srv/widgets main...fix");
+        assert_eq!(
+            r,
+            [(
+                "fix".into(),
+                "fix compared with main in /srv/widgets — nothing is sent to GitHub".into(),
+                "local branch"
+            )]
+        );
+    }
+
+    #[test]
+    fn enter_on_a_local_branch_asks_the_daemon_for_its_review() {
+        let mut app = testing::app(fixture::demo(NOW));
+        app.world_mut().resource_mut::<Palette>().open = true;
+        testing::settle(&mut app);
+        let field = testing::find::<PaletteField>(&mut app, |_| true);
+        app.world_mut()
+            .entity_mut(field)
+            .insert(EditableText::new("/srv/widgets feature/login"));
+        testing::settle(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.world().resource::<Palette>().open);
+        assert!(
+            app.world()
+                .resource::<Asks>()
+                .recorded
+                .contains(&Ask::OpenLocal {
+                    path: "/srv/widgets".into(),
+                    branch: "feature/login".into(),
+                    base: None,
+                }),
+            "the daemon names the review"
+        );
+        assert_eq!(
+            app.world().resource::<Nav>().screen,
+            crate::nav::Screen::Home,
+            "the window waits for the daemon's answer"
+        );
     }
 
     #[test]
