@@ -29,7 +29,7 @@ use crate::screens::review::shell::ModalFor;
 use crate::screens::review::tests_tab::TestsModels;
 use crate::screens::review::tests_tab::body::cockpit_open;
 use crate::screens::review::tests_tab::plan::{
-    RowKind, SECTION, Spawner, StepRow, command_rows, draw_step, labelled, step_rows,
+    LABEL_WIDTH, RowKind, SECTION, Spawner, StepRow, command_rows, draw_step, labelled, step_rows,
 };
 use crate::theme::Swatch;
 use crate::ui::kit::{
@@ -1042,7 +1042,7 @@ fn draw_main(
                     Type::MONO.ink(Swatch::Fg),
                 ));
             } else {
-                labelled(b, fonts, label, |c| {
+                labelled(b, fonts, label, LABEL_WIDTH, |c| {
                     c.spawn(wrapped_text(
                         fonts,
                         command.clone(),
@@ -1057,7 +1057,7 @@ fn draw_main(
         })
         .with_child(text(fonts, "USES", SECTION));
         for (label, value) in &view.uses {
-            labelled(b, fonts, label, |c| {
+            labelled(b, fonts, label, LABEL_WIDTH, |c| {
                 c.spawn(wrapped_text(fonts, value.clone(), Type::BODY));
             });
         }

@@ -11,6 +11,7 @@ pub mod functions;
 pub(crate) mod github_checks;
 pub(crate) mod list;
 pub(crate) mod plan;
+pub(crate) mod plan_system;
 pub mod system;
 pub(crate) mod top;
 
@@ -218,6 +219,22 @@ fn approvable_ids(plan: &SetupPlan) -> BTreeSet<String> {
         .collect()
 }
 
+/// The steps the setup plan starts checked: the plan's that would run, then the system's while
+/// the system is not blocked.
+fn checkable_ids(plan: &SetupPlan) -> BTreeSet<String> {
+    let mut ids = approvable_ids(plan);
+    if let Some(system) = plan.system.as_ref().filter(|s| s.blocked.is_none()) {
+        ids.extend(
+            system
+                .steps
+                .iter()
+                .filter(|s| matches!(s.state, StepState::Missing | StepState::Failed { .. }))
+                .map(|s| s.id.clone()),
+        );
+    }
+    ids
+}
+
 /// The most lines of a failed step's output the setup plan keeps.
 pub const FAILED_LOG_LINES: usize = 40;
 
@@ -365,7 +382,7 @@ impl TestsModel {
             self.plan = Some(PlanModal {
                 recipe_hash: plan.recipe_hash.clone(),
                 shown: plan.steps.iter().map(|s| s.id.clone()).collect(),
-                checked: approvable_ids(plan),
+                checked: checkable_ids(plan),
                 ..PlanModal::default()
             });
         }
@@ -457,6 +474,14 @@ impl TestsModel {
             }
             TestsTell::Refused { ask, message, .. } => {
                 self.pending = None;
+                // The plan opened to start the system has its answer: it stays open only to
+                // show a plan that changed under it.
+                if *ask == TestsAskKind::Prepare
+                    && message != RECIPE_CHANGED
+                    && self.system_plan_sending()
+                {
+                    self.plan = None;
+                }
                 if *ask == TestsAskKind::Prepare {
                     // A setup this window did not start is not one it lists after.
                     self.prepared_here = false;
@@ -478,7 +503,17 @@ impl TestsModel {
         self.touch();
     }
 
+    fn system_plan_sending(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|p| p.mode == PlanMode::System && p.sending)
+    }
+
     fn loaded(&mut self, view: &TestsView) {
+        // The plan opened to start the system closes once its approval is answered.
+        if self.system_plan_sending() {
+            self.plan = None;
+        }
         self.failed_logs.retain(|id, _| {
             view.plan.as_ref().is_some_and(|p| {
                 p.steps
@@ -505,7 +540,7 @@ impl TestsModel {
         }
         if let (Some(modal), Some(plan)) = (self.plan.as_mut(), view.plan.as_ref()) {
             let changed = modal.recipe_hash != plan.recipe_hash;
-            let fits = approvable_ids(plan);
+            let fits = checkable_ids(plan);
             modal.recipe_hash = plan.recipe_hash.clone();
             modal.shown = plan.steps.iter().map(|s| s.id.clone()).collect();
             modal.checked = modal.checked.intersection(&fits).cloned().collect();
@@ -816,6 +851,12 @@ impl Plugin for TestsPlugin {
                     detail::follow_log.run_if(any_with_component::<detail::LogEnd>),
                     github_checks::fill_checks.run_if(tests_views_changed),
                     plan::open_plans.run_if(plan::plan_work),
+                    plan_system::send_started_system.run_if(
+                        resource_changed::<system::SystemModels>
+                            .or_eager(resource_changed::<TestsModels>)
+                            .or_eager(resource_changed::<ReviewTabs>)
+                            .or_eager(resource_changed::<Model>),
+                    ),
                     plan::fill_plan.run_if(tests_views_changed),
                     plan::cancel_plan.run_if(plan::modal_up),
                     functions::cases::commit_fields.run_if(on_message::<FieldCommitted>),
