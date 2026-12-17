@@ -502,3 +502,5 @@ fn a_closed_review_forgets_its_system() {
     testing::settle(&mut app);
     assert!(!app.world().resource::<SystemModels>().0.contains_key(&pr));
 }
+
+mod right;

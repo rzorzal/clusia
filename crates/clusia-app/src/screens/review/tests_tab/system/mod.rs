@@ -3,7 +3,9 @@
 //! the pull request, its agent or its running code: nothing in this module draws it, opens it or
 //! acts on it.
 
+pub mod endpoints;
 pub mod frame;
+pub mod logs;
 pub mod network;
 pub mod status;
 pub mod views;
@@ -685,6 +687,11 @@ pub fn register(app: &mut App) {
             network::open_network_modal.run_if(system_changed),
             network::fill_network_modal.run_if(system_changed),
             network::cancel_network.run_if(network::network_modal_up),
+            endpoints::fill_endpoints.run_if(system_changed),
+            logs::frame_logs.run_if(system_changed),
+            logs::fill_log_tabs.run_if(system_changed),
+            logs::fill_log_pane.run_if(system_changed),
+            logs::follow_scroll.run_if(system_changed),
         )
             .chain()
             .after(body::fill_tests)
