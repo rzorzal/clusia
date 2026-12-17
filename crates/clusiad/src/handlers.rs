@@ -16,6 +16,7 @@ use crate::agent;
 use crate::checks;
 use crate::first_run;
 use crate::giphy;
+use crate::local;
 use crate::media;
 use crate::news;
 use crate::notifications;
@@ -90,6 +91,9 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         Command::SetToken { token } => set_token(shared, &token).await,
         Command::ClearToken => clear_token(shared).await,
         Command::PrepareWorktree { pr } => worktrees::prepare(shared, &pr).await,
+        Command::AddLocalReview { path, branch, base } => {
+            local::add(shared, &path, &branch, base.as_deref()).await
+        }
         Command::OpenReview { pr } => reviews::open(shared, client, &pr).await,
         Command::GetReview { pr } => reviews::get(shared, &pr).await,
         Command::GetCachedReview { pr } => reviews::cached(shared, &pr).await,

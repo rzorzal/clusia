@@ -237,6 +237,10 @@ pub(crate) async fn whats_new(shared: &Shared, pr: &PrRef) -> Outcome {
     let Some(since) = review.last_seen_at else {
         return Outcome::Ok(Reply::WhatsNew(Vec::new()));
     };
+    // What's new comes from GitHub (commits, comments, checks); a local review has none of it.
+    if pr.is_local() {
+        return Outcome::Ok(Reply::WhatsNew(Vec::new()));
+    }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),
@@ -378,6 +382,10 @@ pub(crate) async fn check_saved_reviews(shared: &Arc<Shared>) {
             continue;
         }
         let pr = stored.pr.clone();
+        // A local branch is read again when its review opens; there is no pull request to poll.
+        if pr.is_local() {
+            continue;
+        }
         if !shared.checkout_due(&pr) {
             continue;
         }

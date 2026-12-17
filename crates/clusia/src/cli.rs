@@ -44,10 +44,21 @@ pub enum Command {
         /// `owner/repo#number` or a pull request URL.
         pr: String,
     },
-    /// Open a pull request for review: refresh, prepare the worktree, show what's new.
+    /// Open a pull request for review: refresh, prepare the worktree, show what's new. With
+    /// `--branch`, review a branch of a repository on this Mac instead, as if it were a pull
+    /// request: nothing about it is sent to GitHub, and it is never published.
     Open {
-        /// `owner/repo#number` or a pull request URL.
-        pr: String,
+        /// `owner/repo#number` or a pull request URL; with `--branch`, the repository's path
+        /// (the current directory when left out).
+        #[arg(required_unless_present = "branch")]
+        pr: Option<String>,
+        /// Review this local branch.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// With --branch: the branch to compare with (a local branch, or one such as
+        /// `origin/main`); the repository's default branch when left out.
+        #[arg(long, requires = "branch", value_name = "BRANCH")]
+        base: Option<String>,
     },
     /// Work on a review's draft and publish it.
     #[command(subcommand)]

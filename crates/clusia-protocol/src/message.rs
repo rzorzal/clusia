@@ -19,9 +19,9 @@ use clusia_core::tests::{
 };
 use clusia_core::{
     ActivitySummary, CheckKind, CheckResult, ChecksSummary, Config, DraftItem, DraftKind,
-    EventKind, FileDiff, Finding, HiddenComments, MediaKind, OpenTabs, Pass, PrConversation,
-    PrDetail, PrFilter, PrRef, PrSummary, Profile, Review, ReviewState, Role, Side, ThreadRef,
-    Verdict,
+    EventKind, FileDiff, Finding, HiddenComments, LocalReview, MediaKind, OpenTabs, Pass,
+    PrConversation, PrDetail, PrFilter, PrRef, PrSummary, Profile, Review, ReviewState, Role, Side,
+    ThreadRef, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,15 @@ pub enum Command {
     /// Fetch the PR head and create/update its worktree.
     PrepareWorktree {
         pr: PrRef,
+    },
+    /// Name a local branch for review: `branch` of the repository at `path`, compared with
+    /// `base` (the repository's default branch when `None`). Answers `Reply::Local` with the
+    /// `_local/<repo>#<n>` it is reviewed as; `OpenReview` opens it. Nothing reaches GitHub.
+    AddLocalReview {
+        path: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// Refresh everything from GitHub, prepare the worktree, and create or reopen the review.
     OpenReview {
@@ -735,6 +744,8 @@ pub enum Reply {
     Sync(SyncStatus),
     Auth(AuthInfo),
     Worktree(WorktreeInfo),
+    /// The local review `AddLocalReview` named.
+    Local(LocalReview),
     Review(Box<ReviewView>),
     ReviewFile(Box<Review>),
     Cached(Box<CachedReview>),
@@ -2380,6 +2391,16 @@ mod tests {
             Command::SetToken { token: "t".into() },
             Command::ClearToken,
             Command::PrepareWorktree { pr: acme7() },
+            Command::AddLocalReview {
+                path: "/Users/octo/widgets".into(),
+                branch: "feature/login".into(),
+                base: None,
+            },
+            Command::AddLocalReview {
+                path: "/Users/octo/widgets".into(),
+                branch: "fix".into(),
+                base: Some("origin/main".into()),
+            },
         ] {
             round_trip(ClientMessage::Request { id: 1, cmd });
         }
@@ -2412,6 +2433,12 @@ mod tests {
                 head_sha: "b".repeat(40),
                 clone: "/c".into(),
                 cloned: false,
+            }),
+            Reply::Local(clusia_core::LocalReview {
+                pr: "_local/widgets#1000000001".parse().unwrap(),
+                repo: "/Users/octo/widgets".into(),
+                branch: "feature/login".into(),
+                base: "main".into(),
             }),
         ] {
             round_trip(ServerMessage::Response {

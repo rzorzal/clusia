@@ -15,6 +15,17 @@ use crate::state::Shared;
 use crate::sync;
 
 pub(crate) async fn prepare(shared: &Shared, pr: &PrRef) -> Outcome {
+    if pr.is_local() {
+        return match crate::local::open(shared, pr).await {
+            Ok((opened, detail)) => Outcome::Ok(Reply::Worktree(WorktreeInfo {
+                path: opened.worktree,
+                head_sha: detail.head_sha,
+                clone: opened.repo.display().to_string(),
+                cloned: false,
+            })),
+            Err(out) => out,
+        };
+    }
     let gh = match sync::github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),

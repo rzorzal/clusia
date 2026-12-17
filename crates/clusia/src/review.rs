@@ -86,7 +86,45 @@ pub(crate) async fn open(
     pr: &str,
 ) -> Result<Output, CliError> {
     let pr = parse_pr(pr)?;
+    let client = connect(paths, home).await?;
+    open_ref(client, pr).await
+}
+
+/// `clusia open --branch`: names the branch of the repository at `path` for review, then opens
+/// it like a pull request.
+pub(crate) async fn open_local(
+    paths: &clusia_core::Paths,
+    home: Option<&Path>,
+    path: Option<&str>,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<Output, CliError> {
+    let path = path.unwrap_or(".");
+    let absolute = std::fs::canonicalize(path)
+        .map_err(|e| CliError::Other(format!("cannot read {path}: {e}")))?;
     let mut client = connect(paths, home).await?;
+    let entry = match client
+        .request(Request::AddLocalReview {
+            path: absolute.display().to_string(),
+            branch: branch.to_string(),
+            base: base.map(str::to_string),
+        })
+        .await?
+    {
+        Reply::Local(entry) => entry,
+        other => return Err(unexpected(other)),
+    };
+    eprintln!(
+        "{} · {} compared with {} in {}",
+        entry.pr,
+        printable(&entry.branch),
+        printable(&entry.base),
+        printable(&entry.repo)
+    );
+    open_ref(client, entry.pr).await
+}
+
+async fn open_ref(mut client: clusia_protocol::Client, pr: PrRef) -> Result<Output, CliError> {
     client
         .request(Request::Subscribe {
             topics: vec![topics::REVIEWS.into()],
@@ -127,6 +165,13 @@ pub(crate) async fn open(
     ];
     if let Some(w) = &view.worktree {
         lines.push(format!("worktree: {w}"));
+    }
+    if pr.is_local() {
+        lines.push(format!(
+            "local branch {} against {}: nothing is published to GitHub",
+            printable(&d.head_ref),
+            printable(&d.base_ref)
+        ));
     }
     let items = &view.review.draft.items;
     if !items.is_empty() {
