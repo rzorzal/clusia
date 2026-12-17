@@ -131,6 +131,8 @@ pub enum Modal {
     CockpitMain,
     /// The confirmation to remove a scenario, for `CockpitModel.modal`.
     CockpitRemove,
+    /// The confirmation to allow the system outbound network, for `SystemModel.network_confirm`.
+    SystemNetwork,
 }
 
 /// What the comment editor writes.

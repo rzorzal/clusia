@@ -619,6 +619,43 @@ pub fn open_cockpit(app: &mut App, pr: &PrRef, view: clusia_core::cockpit::Cockp
     settle(app);
 }
 
+/// Opens the Tests section of `pr` with `tests` on its System sub-tab, the system asked at the
+/// review tab's head and the key of `tests`, and `system` told as what it answered, then
+/// settles.
+pub fn open_system(
+    app: &mut App,
+    pr: &PrRef,
+    tests: clusia_core::tests::TestsView,
+    system: clusia_core::system::SystemView,
+) {
+    use crate::screens::review::tests_tab::system::{SystemModels, system_key};
+    use crate::screens::review::tests_tab::{SubTab, TestsModels};
+    let key = system_key(&tests);
+    set_section(app, pr, ReviewSection::Tests);
+    open_tests(app, pr, tests);
+    app.world_mut()
+        .resource_mut::<TestsModels>()
+        .0
+        .entry(pr.clone())
+        .or_default()
+        .sub = SubTab::System;
+    let head = ready(app, pr).view.review.head_sha.clone();
+    {
+        let mut models = app.world_mut().resource_mut::<SystemModels>();
+        let model = models.0.entry(pr.clone()).or_default();
+        let _ = model.ask_load(pr, &head, key);
+    }
+    tell(
+        app,
+        Tell::System(crate::bridge::SystemTell::Loaded {
+            pr: pr.clone(),
+            kind: crate::bridge::SystemAskKind::Load,
+            view: Box::new(system),
+        }),
+    );
+    settle(app);
+}
+
 /// The demo app with the demo review open and ready (`fixture::demo_review` without its
 /// What's new rows, so no modal opens), and no recorded asks.
 pub fn demo_review_app() -> App {

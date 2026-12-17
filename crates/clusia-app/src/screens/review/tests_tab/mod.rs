@@ -11,6 +11,7 @@ pub mod functions;
 pub(crate) mod github_checks;
 pub(crate) mod list;
 pub(crate) mod plan;
+pub mod system;
 pub(crate) mod top;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -103,13 +104,39 @@ pub struct LiveRun {
 }
 
 /// The setup plan modal as the reviewer sees it: the plan it drew and what is checked.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanModal {
     pub recipe_hash: String,
     pub shown: Vec<String>,
     pub checked: BTreeSet<String>,
     pub changed_note: bool,
     pub sending: bool,
+    pub mode: PlanMode,
+    /// Whether the SYSTEM section is checked, in the Tests mode that names it with the rest.
+    pub system_checked: bool,
+}
+
+impl Default for PlanModal {
+    fn default() -> Self {
+        Self {
+            recipe_hash: String::new(),
+            shown: Vec::new(),
+            checked: BTreeSet::new(),
+            changed_note: false,
+            sending: false,
+            mode: PlanMode::default(),
+            system_checked: true,
+        }
+    }
+}
+
+/// What the setup plan modal was opened for: the tests' setup, or starting the system from the
+/// System sub-tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanMode {
+    #[default]
+    Tests,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +145,7 @@ pub enum SubTab {
     Auto,
     Functions,
     Cockpit,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -342,6 +370,16 @@ impl TestsModel {
             });
         }
         self.touch();
+    }
+
+    /// Opens the setup plan modal to start the system: what it approves includes the system.
+    /// The tab's modal is set where the click is handled.
+    pub fn open_system_plan(&mut self) {
+        self.plan = None;
+        self.open_plan();
+        if let Some(modal) = self.plan.as_mut() {
+            modal.mode = PlanMode::System;
+        }
     }
 
     /// Records that a tests ask went out, so its button stays off until the answer comes.
@@ -798,6 +836,7 @@ impl Plugin for TestsPlugin {
                     .after(functions::cases::fill_cases),
             );
         cockpit::register(app);
+        system::register(app);
     }
 }
 
