@@ -338,6 +338,7 @@ pub fn on_back(
     };
     model.sub = match model.last_sub {
         SubTab::Functions => SubTab::Functions,
+        SubTab::System => SubTab::System,
         _ => SubTab::Auto,
     };
     model.touch();

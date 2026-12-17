@@ -3,6 +3,9 @@
 //! the pull request, its agent or its running code: nothing in this module draws it, opens it or
 //! acts on it.
 
+pub mod frame;
+pub mod network;
+pub mod status;
 pub mod views;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -18,7 +21,7 @@ use clusia_core::tests::{RECIPE_CHANGED, RunnerKind, StepState, TestsPhase, Test
 
 use super::{SubTab, TabState, TestsModel, TestsModels, body, tab_state};
 use crate::bridge::{Ask, Asks, Connection, Model, SystemAskKind, SystemTell};
-use crate::nav::MinuteTick;
+use crate::nav::{MinuteTick, Nav};
 use crate::review_state::{ReviewSection, ReviewTabs};
 use crate::screens::review::ReviewSystems;
 
@@ -549,8 +552,12 @@ pub fn system_changed(
     tabs: Res<ReviewTabs>,
     model: Res<Model>,
     tick: Res<MinuteTick>,
+    fresh: Query<(), Added<frame::SystemBody>>,
+    nav: Res<Nav>,
 ) -> bool {
-    models.is_changed()
+    !fresh.is_empty()
+        || nav.is_changed()
+        || models.is_changed()
         || tests.is_changed()
         || tabs.is_changed()
         || model.is_changed()
@@ -670,8 +677,16 @@ fn ask_logs(pr: &PrRef, m: &mut SystemModel, asks: &mut Asks) -> bool {
 pub fn register(app: &mut App) {
     app.init_resource::<SystemModels>().add_systems(
         Update,
-        load_system
-            .run_if(system_changed)
+        (
+            load_system.run_if(system_changed),
+            frame::fill_frame.run_if(system_changed),
+            status::fill_status.run_if(system_changed),
+            status::fill_detail.run_if(system_changed),
+            network::open_network_modal.run_if(system_changed),
+            network::fill_network_modal.run_if(system_changed),
+            network::cancel_network.run_if(network::network_modal_up),
+        )
+            .chain()
             .after(body::fill_tests)
             .after(ReviewSystems),
     );

@@ -17,7 +17,7 @@ use clusia_core::tests::{
 };
 
 use super::body::{EditRecipe, on_edit_recipe};
-use super::{TabState, TestsAskKind, TestsModel, TestsModels};
+use super::{PlanMode, TabState, TestsAskKind, TestsModel, TestsModels};
 use crate::agent_name;
 use crate::bridge::{Ask, Asks, Model, Toasts};
 use crate::fonts::UiFonts;
@@ -296,7 +296,13 @@ pub(super) fn plan_action(
     let has_plan = model.is_some_and(|m| m.plan.is_some());
     match modal {
         Some(Modal::TestSetup) => {
-            if has_plan && matches!(state, Some(TabState::NeedsSetup | TabState::Refused { .. })) {
+            let system_plan = model
+                .and_then(|m| m.plan.as_ref())
+                .is_some_and(|p| p.mode == PlanMode::System);
+            if has_plan
+                && (system_plan
+                    || matches!(state, Some(TabState::NeedsSetup | TabState::Refused { .. })))
+            {
                 Work::Nothing
             } else {
                 Work::Close
@@ -485,7 +491,7 @@ pub(super) fn refocus(
 
 pub(super) type Spawner<'a> = ChildSpawnerCommands<'a>;
 
-pub(super) const SECTION: Type = Type {
+pub(in crate::screens::review::tests_tab) const SECTION: Type = Type {
     size: 11.0,
     weight: 600,
     ink: Swatch::Muted,
