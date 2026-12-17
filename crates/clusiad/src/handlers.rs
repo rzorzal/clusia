@@ -464,6 +464,7 @@ pub(crate) fn provider_error(e: ProviderError) -> Outcome {
         ProviderError::RateLimited { .. } => ErrorCode::RateLimited,
         ProviderError::NotFound(_) => ErrorCode::NotFound,
         ProviderError::Offline(_) => ErrorCode::Offline,
+        ProviderError::LocalReview(_) => ErrorCode::InvalidState,
         ProviderError::Http { .. }
         | ProviderError::Decode(_)
         | ProviderError::GraphQl(_)

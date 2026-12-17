@@ -5,6 +5,15 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// The owner of every local review: a branch of a repository on this Mac, reviewed with no pull
+/// request behind it. GitHub logins never start with `_`, so no pull request can carry it.
+pub const LOCAL_OWNER: &str = "_local";
+
+/// The first number a local review gets. Clúsia pins commits in a repository under refs named by
+/// number alone (`refs/clusia/reviewed/pr-<n>`), and the same repository may also serve pull
+/// requests, so local numbers start far above any pull request's.
+pub const LOCAL_FIRST: u64 = 1_000_000_001;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PrRef {
     pub owner: String,
@@ -50,6 +59,12 @@ impl PrRef {
         } else {
             Err(PrRefError::Invalid(format!("{owner}/{repo}#{number}")))
         }
+    }
+
+    /// A local review (`_local/<repo>#<n>`): a branch compared with a base on this Mac. It has
+    /// no pull request on GitHub, and nothing about it is ever sent there.
+    pub fn is_local(&self) -> bool {
+        self.owner == LOCAL_OWNER
     }
 
     /// `owner/repo`.
@@ -216,6 +231,17 @@ mod tests {
         assert_eq!(p.to_string(), "acme/widgets#7");
         assert_eq!(p.slug(), "acme/widgets");
         assert_eq!(p.file_key(), "acme~widgets~7");
+    }
+
+    #[test]
+    fn a_local_review_round_trips_and_is_told_apart() {
+        let local = PrRef::new(LOCAL_OWNER, "widgets", LOCAL_FIRST).unwrap();
+        assert!(local.is_local());
+        assert_eq!(local.to_string(), "_local/widgets#1000000001");
+        assert_eq!(pr(&local.to_string()), local);
+        assert_eq!(PrRef::from_file_key(&local.file_key()), Some(local));
+        assert!(!pr("acme/widgets#7").is_local());
+        assert!(!pr("local/widgets#7").is_local());
     }
 
     #[test]

@@ -74,6 +74,11 @@ impl Paths {
         self.worktrees_dir().join(pr.file_key())
     }
 
+    /// The local reviews: which repository and branch each `_local/<repo>#<n>` stands for.
+    pub fn local_reviews_file(&self) -> PathBuf {
+        self.root.join("local-reviews.json")
+    }
+
     pub fn reviews_dir(&self) -> PathBuf {
         self.root.join("reviews")
     }

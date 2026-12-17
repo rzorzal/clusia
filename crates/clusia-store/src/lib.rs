@@ -9,6 +9,7 @@ pub mod checks;
 pub mod config;
 pub mod diagrams;
 pub mod hidden;
+pub mod local;
 pub mod reviews;
 pub mod stories;
 pub mod tabs;
@@ -25,6 +26,7 @@ pub use diagrams::{
     next_diagram_number, save_diagram_version,
 };
 pub use hidden::{delete_hidden, load_hidden, save_hidden};
+pub use local::{load_local_reviews, save_local_reviews};
 pub use reviews::{ReviewLoad, delete_review, list_reviews, load_review, save_review};
 pub use stories::{
     delete_stories, load_latest_story_version, load_read_marks, load_story_version,

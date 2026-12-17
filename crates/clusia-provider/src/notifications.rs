@@ -155,6 +155,7 @@ impl GitHub {
 
     /// Every submitted review of `pr`, oldest first; pending ones (always yours) are left out.
     pub async fn list_reviews(&self, pr: &PrRef) -> Result<Vec<ReviewInfo>, ProviderError> {
+        Self::on_github(pr)?;
         let raw: Vec<RawReview> = decode_list(
             self.get_paginated(&format!(
                 "{}/pulls/{}/reviews",
@@ -188,6 +189,7 @@ impl GitHub {
         pr: &PrRef,
         reviewer: &str,
     ) -> Result<Option<u64>, ProviderError> {
+        Self::on_github(pr)?;
         let events = self
             .get_paginated(&format!(
                 "{}/issues/{}/events",

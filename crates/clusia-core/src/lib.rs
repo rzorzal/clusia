@@ -15,6 +15,7 @@ pub mod hidden;
 pub mod hunks;
 pub mod keywords;
 pub mod launch_agent;
+pub mod local;
 pub mod logging;
 pub mod media;
 pub mod notify;
@@ -54,11 +55,12 @@ pub use draft::{
 };
 pub use editor::{EditorError, editor_argv};
 pub use hidden::{HiddenComments, HiddenState};
+pub use local::{LocalReview, LocalReviews, local_repo_name};
 pub use media::{MAX_MEDIA_BYTES, MediaKind};
 pub use notify::OpenTarget;
 pub use paths::{LAUNCH_AGENT_FILE, Paths, PathsError};
 pub use people::Profile;
-pub use pr::{PrDetail, PrFilter, PrRef, PrRefError, PrSummary};
+pub use pr::{LOCAL_FIRST, LOCAL_OWNER, PrDetail, PrFilter, PrRef, PrRefError, PrSummary};
 pub use prdata::{
     CheckRun, ChecksSummary, CommitInfo, FileDiff, IssueComment, PrConversation, ReviewCache,
     ReviewInfo, ReviewThread, ThreadComment, ThreadPost,

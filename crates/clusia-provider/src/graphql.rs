@@ -269,6 +269,7 @@ impl GitHub {
 
     /// The pull request's node id, head and the viewer's own pending review.
     pub async fn pr_node(&self, pr: &PrRef) -> Result<PrNode, ProviderError> {
+        Self::on_github(pr)?;
         let data = self.graphql(PR_NODE, Self::pr_variables(pr)).await?;
         let node = data
             .get("repository")
@@ -295,6 +296,7 @@ impl GitHub {
 
     /// Every review thread of the pull request (100 per page, at most 30 pages).
     pub async fn review_threads(&self, pr: &PrRef) -> Result<Vec<ReviewThread>, ProviderError> {
+        Self::on_github(pr)?;
         let mut threads = Vec::new();
         let mut after: Option<String> = None;
         for _ in 0..MAX_PAGES {

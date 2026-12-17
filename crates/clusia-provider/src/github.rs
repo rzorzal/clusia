@@ -31,6 +31,9 @@ pub enum ProviderError {
     Decode(String),
     #[error("GitHub refused the request: {0}")]
     GraphQl(String),
+    /// A local review: it has no pull request, so nothing about it is asked of or sent to GitHub.
+    #[error("{0} is a local review: it has no pull request on GitHub")]
+    LocalReview(String),
     /// A GraphQL write answered without the object it should have returned (named in `.0`).
     #[error("GitHub refused the request: {0} came back empty")]
     EmptyPayload(String),
@@ -522,6 +525,7 @@ impl GitHub {
     }
 
     pub async fn close_pr(&self, pr: &PrRef) -> Result<(), ProviderError> {
+        Self::on_github(pr)?;
         let path = format!("{}/pulls/{}", Self::repo_path(pr), pr.number);
         self.send(
             reqwest::Method::PATCH,
@@ -532,11 +536,20 @@ impl GitHub {
         .map(|_| ())
     }
 
+    /// Refuses a local review before any request is built: no call about it ever leaves the Mac.
+    pub(crate) fn on_github(pr: &PrRef) -> Result<(), ProviderError> {
+        if pr.is_local() {
+            return Err(ProviderError::LocalReview(pr.to_string()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn repo_path(pr: &PrRef) -> String {
         format!("/repos/{}/{}", pr.owner, pr.repo)
     }
 
     pub async fn get_files(&self, pr: &PrRef) -> Result<Vec<FileDiff>, ProviderError> {
+        Self::on_github(pr)?;
         let raw: Vec<RawFile> = decode_list(
             self.get_paginated(&format!(
                 "{}/pulls/{}/files",
@@ -559,6 +572,7 @@ impl GitHub {
     }
 
     pub async fn get_conversation(&self, pr: &PrRef) -> Result<PrConversation, ProviderError> {
+        Self::on_github(pr)?;
         let base = Self::repo_path(pr);
         let thread_path = format!("{base}/pulls/{}/comments", pr.number);
         let comment_path = format!("{base}/issues/{}/comments", pr.number);
@@ -608,6 +622,7 @@ impl GitHub {
     }
 
     pub async fn get_commits(&self, pr: &PrRef) -> Result<Vec<CommitInfo>, ProviderError> {
+        Self::on_github(pr)?;
         let raw: Vec<RawCommit> = decode_list(
             self.get_paginated(&format!(
                 "{}/pulls/{}/commits",
@@ -639,6 +654,7 @@ impl GitHub {
         pr: &PrRef,
         sha: &str,
     ) -> Result<Vec<CheckRun>, ProviderError> {
+        Self::on_github(pr)?;
         let path = format!("{}/commits/{sha}/check-runs", Self::repo_path(pr));
         let raw: Vec<RawCheckRun> = decode_list(
             self.get_paginated_in(&path, Some("check_runs"), &[], true)
@@ -658,6 +674,7 @@ impl GitHub {
     }
 
     pub async fn get_checks(&self, pr: &PrRef, sha: &str) -> Result<ChecksSummary, ProviderError> {
+        Self::on_github(pr)?;
         Ok(ChecksSummary::of(&self.get_check_runs(pr, sha).await?))
     }
 
@@ -853,6 +870,7 @@ impl GitHub {
     }
 
     pub async fn get_pr(&self, pr: &PrRef) -> Result<PrDetail, ProviderError> {
+        Self::on_github(pr)?;
         let path = format!("/repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number);
         let (body, _) = self.get(&path, &[]).await?;
         let p: PullResponse = decode(body)?;
@@ -971,6 +989,40 @@ mod tests {
         assert_eq!(
             profile.avatar_url.as_deref(),
             Some("https://avatars.githubusercontent.com/u/1?v=4")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_review_never_reaches_github() {
+        let server = MockServer::start().await;
+        let client = gh(&server);
+        let local = PrRef::new(
+            clusia_core::LOCAL_OWNER,
+            "widgets",
+            clusia_core::LOCAL_FIRST,
+        )
+        .unwrap();
+        let refused = |r: Result<(), ProviderError>| {
+            assert_eq!(
+                r.unwrap_err(),
+                ProviderError::LocalReview("_local/widgets#1000000001".into())
+            );
+        };
+        refused(client.get_pr(&local).await.map(drop));
+        refused(client.get_files(&local).await.map(drop));
+        refused(client.get_conversation(&local).await.map(drop));
+        refused(client.get_commits(&local).await.map(drop));
+        refused(client.get_checks(&local, "abc").await.map(drop));
+        refused(client.get_check_runs(&local, "abc").await.map(drop));
+        refused(client.close_pr(&local).await);
+        refused(client.pr_node(&local).await.map(drop));
+        refused(client.review_threads(&local).await.map(drop));
+        refused(client.list_reviews(&local).await.map(drop));
+        refused(client.latest_review_request(&local, "octo").await.map(drop));
+        assert!(!ProviderError::LocalReview("x".into()).is_ambiguous());
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "nothing was asked"
         );
     }
 
