@@ -70,11 +70,9 @@ pub(super) fn guard(
 }
 
 /// A URL `guard` let through: the only thing the load generator sends to.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Guarded(reqwest::Url);
 
-#[allow(dead_code)]
 impl Guarded {
     pub(super) fn url(&self) -> &reqwest::Url {
         &self.0
@@ -82,7 +80,6 @@ impl Guarded {
 }
 
 /// `guard`, kept as a `Guarded`.
-#[allow(dead_code)]
 pub(super) fn guarded(
     shared: &Shared,
     pr: &PrRef,

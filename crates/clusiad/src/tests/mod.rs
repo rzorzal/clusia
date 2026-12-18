@@ -18,10 +18,12 @@ mod env;
 mod functions_lab;
 #[cfg(test)]
 mod lab;
-#[allow(dead_code)]
 mod load_gen;
 #[cfg(test)]
 mod load_lab;
+mod load_run;
+#[cfg(test)]
+mod load_run_lab;
 mod loads;
 #[cfg(test)]
 mod main_lab;
@@ -108,6 +110,7 @@ pub(super) enum Doing {
     System,
     Endpoints,
     Loads,
+    Load,
 }
 
 impl Doing {
@@ -126,6 +129,7 @@ impl Doing {
             Doing::System => "starting the system",
             Doing::Endpoints => "reading the endpoints",
             Doing::Loads => "writing load tests",
+            Doing::Load => "running load",
         }
     }
 
@@ -144,7 +148,12 @@ impl Doing {
     pub(super) fn is_cockpit(self) -> bool {
         matches!(
             self,
-            Doing::Scenarios | Doing::Bench | Doing::Main | Doing::Cockpit | Doing::Loads
+            Doing::Scenarios
+                | Doing::Bench
+                | Doing::Main
+                | Doing::Cockpit
+                | Doing::Loads
+                | Doing::Load
         )
     }
 }

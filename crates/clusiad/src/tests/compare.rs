@@ -13,9 +13,9 @@ use clusia_core::PrRef;
 use clusia_core::cockpit::{
     BENCH_MAX_BYTES, COCKPIT_CHANGED, COMPARE_MAX_SECS, CockpitActivity, CockpitScope,
     CompareOutcome, CompareRecord, ComparisonView, Freshness, Input, ItemKind, ItemRef,
-    ItemResults, ItemSupport, LOAD_LATER, MAIN_FIRST, Metric, NEW_FUNCTION, NO_SCENARIOS,
-    NOT_APPROVED, RoundEnd, RoundResult, RunSide, SERVICES_ON_MAIN, Sample, Series, SideRecord,
-    SideView, WARMUP_MAX_SECS, approval_hash, comparison_view, freshness, script_sha, side_view,
+    ItemResults, ItemSupport, MAIN_FIRST, Metric, NEW_FUNCTION, NO_SCENARIOS, NOT_APPROVED,
+    RoundEnd, RoundResult, RunSide, SERVICES_ON_MAIN, Sample, Series, SideRecord, SideView,
+    WARMUP_MAX_SECS, approval_hash, comparison_view, freshness, script_sha, side_view,
     valid_scenario_slug,
 };
 use clusia_core::functions::{FunctionChange, FunctionLang, valid_slug};
@@ -240,19 +240,19 @@ struct Sides {
 
 /// Publishes a run's points in batches, never more often than `OUTPUT_EVERY_MS`, and only when
 /// a point arrives.
-struct SampleBatch<'a> {
-    shared: &'a Shared,
-    pr: &'a PrRef,
-    run: &'a str,
-    item: &'a ItemRef,
-    side: RunSide,
-    round: u32,
-    pending: Vec<Sample>,
-    last: Option<Instant>,
+pub(super) struct SampleBatch<'a> {
+    pub shared: &'a Shared,
+    pub pr: &'a PrRef,
+    pub run: &'a str,
+    pub item: &'a ItemRef,
+    pub side: RunSide,
+    pub round: u32,
+    pub pending: Vec<Sample>,
+    pub last: Option<Instant>,
 }
 
 impl SampleBatch<'_> {
-    fn point(&mut self, point: Sample) {
+    pub(super) fn point(&mut self, point: Sample) {
         if self.pending.len() >= BATCH_MAX {
             self.pending.remove(0);
         }
@@ -262,7 +262,7 @@ impl SampleBatch<'_> {
         }
     }
 
-    fn send(&mut self) {
+    pub(super) fn send(&mut self) {
         if self.pending.is_empty() {
             return;
         }
@@ -475,7 +475,9 @@ pub(crate) async fn run_cockpit(
 ) -> Outcome {
     if let CockpitScope::Item { item } = &scope {
         match item.kind {
-            ItemKind::Load => return reviews::invalid_state(LOAD_LATER),
+            ItemKind::Load => {
+                return super::load_run::run_load(shared, pr, &item.id, on_main, &seen).await;
+            }
             ItemKind::Scenario if !valid_scenario_slug(&item.id) => {
                 return reviews::bad_request("invalid scenario id");
             }
@@ -1347,7 +1349,11 @@ struct RoundAt {
 }
 
 /// Adds the peak memory and the average CPU of `points` inside `window` to `metrics`.
-fn add_usage(metrics: &mut BTreeMap<Metric, u64>, points: &[Sample], window: Option<(u64, u64)>) {
+pub(super) fn add_usage(
+    metrics: &mut BTreeMap<Metric, u64>,
+    points: &[Sample],
+    window: Option<(u64, u64)>,
+) {
     let (peak, average) = summarize(points, window);
     if let Some(peak) = peak {
         metrics.insert(Metric::PeakMemory, peak);

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use clusia_core::PrRef;
 use clusia_core::cockpit::{
-    CockpitActivity, CompareOutcome, InputView, ItemKind, ItemRef, ItemSupport, freshness,
-    scenario_slug, side_view, valid_scenario_slug,
+    CompareOutcome, InputView, ItemKind, ItemRef, ItemSupport, freshness, scenario_slug, side_view,
+    valid_scenario_slug,
 };
 use clusia_core::load::{
     LOAD_FILE, LOAD_FILE_MAX, LOADS_MAX, LoadAsk, LoadBlock, LoadInput, LoadPromptContext,
@@ -44,7 +44,6 @@ const EDITS_FILE: &str = "edits.json";
 const EDITS_MAX: usize = 65_536;
 
 /// A listed load test with what a run needs of it.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct LoadItem {
     pub slug: String,
@@ -624,10 +623,4 @@ pub(crate) async fn write_loads(shared: &Arc<Shared>, pr: &PrRef, ask: LoadAsk) 
     };
     spawn_activity(shared, pr, id, live, job);
     Outcome::Ok(Reply::Ack)
-}
-
-/// Whether the cockpit activity is a run of a load test.
-#[allow(dead_code)]
-pub(super) fn is_load(activity: &CockpitActivity) -> bool {
-    matches!(activity, CockpitActivity::Running { item, .. } if item.kind == ItemKind::Load)
 }
