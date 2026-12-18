@@ -170,8 +170,8 @@ pub(super) struct Entry {
     pub activity: Option<Activity>,
     /// Why the last activity failed, until the next one begins.
     pub failed: Option<String>,
-    /// Why each step failed in the last setup, by step id.
-    pub step_failures: BTreeMap<String, String>,
+    /// Why each step failed in the last setup and the end of its output, by step id.
+    pub step_failures: BTreeMap<String, (String, Option<String>)>,
     /// The recipe hash whose compose services were pulled and built this session.
     pub services_ready: Option<String>,
     /// The stack the `services` step built from `docker compose config`, by recipe hash.

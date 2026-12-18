@@ -398,21 +398,23 @@ fn plan_of(
             .collect();
         for step in &mut system.steps {
             if step.state == StepState::Missing
-                && let Some(message) = failures.get(&step.id)
+                && let Some((message, tail)) = failures.get(&step.id)
             {
                 step.state = StepState::Failed {
                     message: message.clone(),
                 };
+                step.tail = tail.clone();
             }
         }
     }
     for step in &mut plan.steps {
         if step.state == StepState::Missing
-            && let Some(message) = failures.get(&step.id)
+            && let Some((message, tail)) = failures.get(&step.id)
         {
             step.state = StepState::Failed {
                 message: message.clone(),
             };
+            step.tail = tail.clone();
         }
     }
     if plan.blocked.is_none() {

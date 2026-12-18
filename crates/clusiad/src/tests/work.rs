@@ -625,10 +625,11 @@ fn say_step(shared: &Shared, pr: &PrRef, step: &str, state: StepState, tail: Opt
 
 /// Keeps why `step` failed until it runs again, and says so.
 fn failed(shared: &Shared, pr: &PrRef, step: &str, message: String, tail: Option<String>) {
+    let kept = tail.clone().filter(|tail| !tail.trim().is_empty());
     shared.tests.with(pr, |entry| {
         entry
             .step_failures
-            .insert(step.to_string(), message.clone());
+            .insert(step.to_string(), (message.clone(), kept));
         entry.facts = None;
     });
     say_step(shared, pr, step, StepState::Failed { message }, tail);

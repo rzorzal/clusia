@@ -1223,6 +1223,68 @@ async fn near_runs_the_named_tests_and_an_empty_set_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_failed_step_keeps_its_output_in_the_plan_until_it_runs_again() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        vec![answer(recipe())],
+        &[7],
+        |x, _| {
+            built(x);
+            x.on_sequence(
+                "docker",
+                &["run"],
+                vec![
+                    // The mount check, then the work step.
+                    FakeReply::ok(""),
+                    FakeReply::chunks(
+                        vec![
+                            (Stream::Out, "Updating crates.io index\n".to_string()),
+                            (Stream::Err, "error: no network\n".to_string()),
+                        ],
+                        101,
+                    ),
+                    FakeReply::ok(""),
+                ],
+            );
+        },
+    );
+    generated(&lab, 7).await;
+    assert!(matches!(
+        approve(&lab, 7, Approve::All).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    settled(&lab, 7).await;
+    // A view read later, as a window opened after the setup reads it, has the output.
+    let Outcome::Ok(Reply::Tests(view)) = get(&lab.shared, &pr(7)).await else {
+        panic!("no view")
+    };
+    let step = view
+        .plan
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|s| s.id == "work:0")
+        .unwrap();
+    assert!(matches!(step.state, StepState::Failed { .. }), "{step:#?}");
+    let tail = step.tail.expect("the output is kept");
+    assert!(tail.contains("error: no network"), "{tail}");
+    // The step runs again and passes: the output goes with the failure.
+    assert!(matches!(
+        approve(&lab, 7, Approve::All).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    let view = settled(&lab, 7).await;
+    let step = view
+        .plan
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|s| s.id == "work:0")
+        .unwrap();
+    assert_eq!((step.state, step.tail), (StepState::Done, None));
+}
+
+#[tokio::test]
 async fn an_invalid_recipe_fails_and_leaves_the_file_alone() {
     let lab = lab(
         Machine::NoEngine,

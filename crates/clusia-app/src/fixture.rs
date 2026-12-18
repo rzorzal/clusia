@@ -902,6 +902,7 @@ fn demo_setup_steps(state: StepState, approved: bool) -> Vec<PlanStep> {
             hint: hint.map(String::from),
             state: state.clone(),
             approved,
+            tail: None,
         };
     vec![
         step(
@@ -1148,6 +1149,7 @@ fn demo_system_plan(approved: bool) -> SystemPlan {
             hint: None,
             state: StepState::Done,
             approved: true,
+            tail: None,
         }],
         start: SYSTEM_START.into(),
         health: Some("GET /health on api, every 1 s, 60 s at most".into()),
@@ -4907,6 +4909,7 @@ pub fn demo_cockpit(now: i64, state: DemoCockpit) -> CockpitView {
             hint: None,
             state: StepState::Missing,
             approved: false,
+            tail: None,
         };
         view.main.phase = MainPhase::NeedsSetup;
         view.main.first_build = true;

@@ -1046,6 +1046,7 @@ mod tests {
             hint: None,
             state,
             approved: false,
+            tail: None,
         }
     }
 
