@@ -18,6 +18,8 @@ mod env;
 mod functions_lab;
 #[cfg(test)]
 mod lab;
+#[allow(dead_code)]
+mod load_gen;
 #[cfg(test)]
 mod main_lab;
 mod main_tree;

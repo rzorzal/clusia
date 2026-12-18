@@ -219,8 +219,11 @@ fn reachable(state: &SystemState) -> bool {
     )
 }
 
-/// The host ports of the review's live system; none when it is not up.
-pub(super) fn mapped_host_ports(shared: &Shared, pr: &PrRef) -> Vec<u16> {
+/// The host ports of the review's live system on `side`; none when it is not up.
+pub(super) fn mapped_host_ports(shared: &Shared, pr: &PrRef, side: RunSide) -> Vec<u16> {
+    if side == RunSide::Main {
+        return Vec::new();
+    }
     shared.tests.with(pr, |entry| {
         entry
             .system

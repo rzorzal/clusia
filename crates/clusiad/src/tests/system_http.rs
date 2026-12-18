@@ -8,8 +8,8 @@ use clusia_core::PrRef;
 use clusia_core::cockpit::RunSide;
 use clusia_core::printable::{is_invisible, printable};
 use clusia_core::system::{
-    HEALTH_REQUEST_SECS, MAIN_SYSTEM_LATER, RESERVED_HEADERS, SEND_BODY_MAX, SEND_CONNECT_SECS,
-    SEND_GUARD, SEND_HEADER_TEXT_MAX, SEND_HEADERS_MAX, SEND_TIMEOUT_TEXT, SendRequest, SendResult,
+    HEALTH_REQUEST_SECS, RESERVED_HEADERS, SEND_BODY_MAX, SEND_CONNECT_SECS, SEND_GUARD,
+    SEND_HEADER_TEXT_MAX, SEND_HEADERS_MAX, SEND_TIMEOUT_TEXT, SendRequest, SendResult,
 };
 
 use super::system::mapped_host_ports;
@@ -45,8 +45,8 @@ fn plain_target(target: &str) -> bool {
 }
 
 /// The URL of `target` on `port`, when `port` is a mapped host port of this review's live
-/// system. `target` may come from agent text, so it is checked before it is parsed and the
-/// parsed URL is checked again.
+/// system on `side`. `target` may come from agent text, so it is checked before it is parsed and
+/// the parsed URL is checked again.
 pub(super) fn guard(
     shared: &Shared,
     pr: &PrRef,
@@ -54,9 +54,6 @@ pub(super) fn guard(
     port: u16,
     target: &str,
 ) -> Result<reqwest::Url, String> {
-    if side == RunSide::Main {
-        return Err(MAIN_SYSTEM_LATER.to_string());
-    }
     if !plain_target(target) {
         return Err(SEND_GUARD.to_string());
     }
@@ -66,10 +63,34 @@ pub(super) fn guard(
         && url.port() == Some(port)
         && url.username().is_empty()
         && url.password().is_none();
-    if !loopback || !mapped_host_ports(shared, pr).contains(&port) {
+    if !loopback || !mapped_host_ports(shared, pr, side).contains(&port) {
         return Err(SEND_GUARD.to_string());
     }
     Ok(url)
+}
+
+/// A URL `guard` let through: the only thing the load generator sends to.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Guarded(reqwest::Url);
+
+#[allow(dead_code)]
+impl Guarded {
+    pub(super) fn url(&self) -> &reqwest::Url {
+        &self.0
+    }
+}
+
+/// `guard`, kept as a `Guarded`.
+#[allow(dead_code)]
+pub(super) fn guarded(
+    shared: &Shared,
+    pr: &PrRef,
+    side: RunSide,
+    port: u16,
+    target: &str,
+) -> Result<Guarded, String> {
+    guard(shared, pr, side, port, target).map(Guarded)
 }
 
 /// Sends `request` to this review's system and answers what came back; every failure is a
@@ -311,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             guard(&lab.shared, &pr(7), RunSide::Main, port, "/").unwrap_err(),
-            MAIN_SYSTEM_LATER
+            SEND_GUARD
         );
         stop_live_system(&lab, 7);
         assert_eq!(

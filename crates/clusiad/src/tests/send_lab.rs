@@ -276,7 +276,7 @@ async fn the_guard_refuses_every_port_and_target_that_leaves_the_mapped_one() {
     assert!(system_http::guard(&lab.shared, &pr(7), RunSide::Pr, host, "/ok?a=b").is_ok());
     assert_eq!(
         system_http::guard(&lab.shared, &pr(7), RunSide::Main, host, "/ok").unwrap_err(),
-        MAIN_SYSTEM_LATER
+        SEND_GUARD
     );
     // Another review's system does not open this review's guard.
     assert!(system_http::guard(&lab.shared, &pr(8), RunSide::Pr, host, "/ok").is_err());
