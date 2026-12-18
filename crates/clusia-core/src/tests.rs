@@ -230,6 +230,10 @@ pub struct PlanStep {
     pub hint: Option<String>,
     pub state: StepState,
     pub approved: bool,
+    /// The end of the output of a failed step's last run (at most `TAIL_MAX` bytes), kept until
+    /// the step runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1018,6 +1022,7 @@ mod wire_and_limits {
                 hint: None,
                 state: StepState::Running,
                 approved: false,
+                tail: None,
             }],
             commands: vec![PlanCommand {
                 key: "all".into(),

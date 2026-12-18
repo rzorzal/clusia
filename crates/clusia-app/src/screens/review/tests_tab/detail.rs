@@ -1212,6 +1212,7 @@ mod tests {
                 hint: None,
                 state: StepState::Running,
                 approved: true,
+                tail: None,
             }],
             true,
         ));

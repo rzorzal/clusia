@@ -853,6 +853,16 @@ pub(super) fn unapprove_system(lab: &Lab, n: u64) {
     lab.shared.tests.with(&pr(n), |entry| entry.facts = None);
 }
 
+/// Waits until every start, restart, stop and teardown the lab began has ended, so a check
+/// that nothing more happened needs no guess of how long it takes.
+pub(super) async fn quiet(lab: &Lab) {
+    let mut live = lab.shared.tests.live.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), live.wait_for(|n| *n == 0))
+        .await
+        .expect("the daemon's background work ended")
+        .unwrap();
+}
+
 /// Waits until review 7's endpoints turn ends.
 pub(super) async fn settle_endpoints(lab: &Lab) {
     settled(lab, 7).await;
