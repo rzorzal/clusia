@@ -26,6 +26,8 @@ pub enum Scene {
     Failed,
     Leave,
     Palette,
+    /// The palette with a repository path typed and its branches listed.
+    PaletteBranches,
     Composer,
     ComposerPreview,
     Emoji,
@@ -378,6 +380,7 @@ mod tests {
     #[test]
     fn composer_media_and_first_run_scenes_parse() {
         for (name, scene) in [
+            ("palette-branches", Scene::PaletteBranches),
             ("composer", Scene::Composer),
             ("composer-preview", Scene::ComposerPreview),
             ("emoji", Scene::Emoji),

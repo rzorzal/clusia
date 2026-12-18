@@ -924,6 +924,7 @@ pub fn stage(world: &mut World, scene: Scene) {
         | Scene::Loading
         | Scene::Failed
         | Scene::Palette
+        | Scene::PaletteBranches
         | Scene::PersonCard => {}
         Scene::FirstRun
         | Scene::FirstRunBoth
@@ -1136,7 +1137,7 @@ pub fn stage(world: &mut World, scene: Scene) {
     {
         let mut nav = world.resource_mut::<Nav>();
         nav.go(&WindowTarget::Review { pr: pr.clone() });
-        if scene == Scene::Palette {
+        if matches!(scene, Scene::Palette | Scene::PaletteBranches) {
             nav.go(&WindowTarget::Home);
         }
     }
@@ -1233,8 +1234,22 @@ pub fn stage(world: &mut World, scene: Scene) {
         *world.resource_mut::<Palette>() = Palette {
             open: true,
             query: "site".into(),
-            cursor: 0,
+            ..Palette::default()
         };
+    }
+    if scene == Scene::PaletteBranches {
+        // A repository path typed into the palette, its branches already read.
+        let path = "/Users/octo/Repos/widgets";
+        *world.resource_mut::<Palette>() = Palette {
+            open: true,
+            query: format!("{path} "),
+            asked: Some(path.into()),
+            ..Palette::default()
+        };
+        world.resource_mut::<Model>().branches = Some(crate::bridge::RepoBranches {
+            path: path.into(),
+            result: Ok(fixture::demo_branches(path, now)),
+        });
     }
     let popover = match scene {
         Scene::Emoji => Some(PopoverKind::Emoji),
@@ -1345,14 +1360,14 @@ mod tests {
             let tab = testing::tab(&app, &pr);
             let screen = app.world().resource::<Nav>().screen.clone();
             match scene {
-                Scene::Palette => {
+                Scene::Palette | Scene::PaletteBranches => {
                     assert_eq!(screen, Screen::Home);
                     assert_eq!(testing::count::<PaletteRoot>(&mut app), 1);
                 }
                 _ => assert_eq!(screen, Screen::Review(pr.clone()), "{scene:?}"),
             }
             match scene {
-                Scene::Diff | Scene::Palette => {
+                Scene::Diff | Scene::Palette | Scene::PaletteBranches => {
                     assert_eq!(tab.ui.mode, DiffMode::Unified);
                     if scene == Scene::Diff {
                         assert_eq!(testing::count::<DiffRegion>(&mut app), 1);

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use clusia_core::FileDiff;
+use clusia_core::{FileDiff, LocalBranch};
 
 use crate::diff::{reject_dash, require_object_id};
 use crate::run::{GitError, git};
@@ -172,6 +172,144 @@ pub async fn branch_files(
     )
     .await?;
     Ok(parse_files(&diff))
+}
+
+/// A worktree of a repository, from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: String,
+    /// The branch checked out there (short name); `None` when detached or bare.
+    pub branch: Option<String>,
+    /// The repository's main checkout: the first entry git lists.
+    pub main: bool,
+}
+
+/// Parses `git worktree list --porcelain`.
+pub fn parse_worktrees(porcelain: &str) -> Vec<WorktreeEntry> {
+    let mut out: Vec<WorktreeEntry> = Vec::new();
+    for line in porcelain.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            out.push(WorktreeEntry {
+                path: path.to_string(),
+                branch: None,
+                main: out.is_empty(),
+            });
+        } else if let (Some(entry), Some(branch)) = (out.last_mut(), line.strip_prefix("branch ")) {
+            entry.branch = Some(
+                branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch)
+                    .to_string(),
+            );
+        }
+    }
+    out
+}
+
+/// The worktrees of the repository that contains `repo`.
+pub async fn worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>, GitError> {
+    git(repo, &["worktree", "list", "--porcelain"])
+        .await
+        .map(|out| parse_worktrees(&out))
+}
+
+/// The branch checked out at `path`; `None` when its HEAD is detached.
+pub async fn current_branch(path: &Path) -> Option<String> {
+    git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()
+        .filter(|b| !b.is_empty())
+}
+
+/// The full ref `base` names: a local branch first, else a remote-tracking one.
+async fn base_refname(repo: &Path, base: &str) -> Option<String> {
+    if base.starts_with('-') {
+        return None;
+    }
+    for full in [format!("refs/heads/{base}"), format!("refs/remotes/{base}")] {
+        if verify(repo, &full).await.is_some() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+const FIELD: char = '\u{1f}';
+
+/// One `for-each-ref` line: name, sha, committer date, ahead-behind (may be empty), subject.
+fn parse_branch_line(line: &str) -> Option<LocalBranch> {
+    let mut parts = line.splitn(5, FIELD);
+    let name = parts.next()?.to_string();
+    let sha = parts.next()?.to_string();
+    let committed = parts.next()?.trim().parse().unwrap_or(0);
+    let mut counts = parts
+        .next()?
+        .split_whitespace()
+        .map(|n| n.parse::<u32>().ok());
+    let (ahead, behind) = (counts.next().flatten(), counts.next().flatten());
+    let subject = parts.next().unwrap_or_default().to_string();
+    Some(LocalBranch {
+        name,
+        sha,
+        committed,
+        subject,
+        worktree: None,
+        main_checkout: false,
+        clusia: false,
+        current: false,
+        ahead,
+        behind,
+    })
+}
+
+/// Every local branch of the repository at `path`: its tip, the worktree that has it checked
+/// out, whether it is the one checked out at `path`, and how far it is from `base` (counted
+/// when git can, 2.41 and later). A worktree under `clusia_worktrees` is marked as Clúsia's.
+/// Unsorted.
+pub async fn local_branches(
+    path: &Path,
+    base: Option<&str>,
+    clusia_worktrees: Option<&Path>,
+) -> Result<Vec<LocalBranch>, GitError> {
+    let fields = "%(refname:lstrip=2)%1f%(objectname)%1f%(committerdate:unix)%1f";
+    let subject = "%1f%(contents:subject)";
+    let base_ref = match base {
+        Some(base) => base_refname(path, base).await,
+        None => None,
+    };
+    let mut out = None;
+    if let Some(base_ref) = &base_ref {
+        let format = format!("--format={fields}%(ahead-behind:{base_ref}){subject}");
+        out = git(path, &["for-each-ref", &format, "refs/heads"])
+            .await
+            .ok();
+    }
+    let out = match out {
+        Some(out) => out,
+        None => {
+            let format = format!("--format={fields}{subject}");
+            git(path, &["for-each-ref", &format, "refs/heads"]).await?
+        }
+    };
+    let mut branches: Vec<LocalBranch> = out.lines().filter_map(parse_branch_line).collect();
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let clusia_dir = clusia_worktrees.map(canonical);
+    let trees = worktrees(path).await.unwrap_or_default();
+    let current = current_branch(path).await;
+    for branch in &mut branches {
+        if let Some(tree) = trees
+            .iter()
+            .find(|t| t.branch.as_deref() == Some(branch.name.as_str()))
+        {
+            branch.worktree = Some(tree.path.clone());
+            branch.main_checkout = tree.main;
+            branch.clusia = clusia_dir
+                .as_ref()
+                .is_some_and(|dir| canonical(Path::new(&tree.path)).starts_with(dir));
+        }
+        branch.current = current.as_deref() == Some(branch.name.as_str());
+    }
+    Ok(branches)
 }
 
 /// Splits a `git diff` into files: status, paths, counts and the hunks (from the first `@@`).
@@ -379,6 +517,87 @@ mod tests {
             toplevel(&nested).await.unwrap().canonicalize().unwrap(),
             repo.canonicalize().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn branches_say_where_they_are_checked_out() {
+        let (dir, repo) = repo();
+        sh(&repo, &["branch", "fix/typo", "main"]);
+        let linked = dir.path().join("widgets-login");
+        sh(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().unwrap(),
+                "feature/login",
+            ],
+        );
+        let clusia = dir.path().join("clusia").join("worktrees");
+        std::fs::create_dir_all(&clusia).unwrap();
+        let theirs = clusia.join("review");
+        sh(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "in-clusia",
+                theirs.to_str().unwrap(),
+            ],
+        );
+        let all = local_branches(&repo, Some("main"), Some(&clusia))
+            .await
+            .unwrap();
+        let by = |n: &str| all.iter().find(|b| b.name == n).unwrap();
+        assert_eq!(all.len(), 4, "{all:?}");
+        let main = by("main");
+        assert!(main.current && main.main_checkout);
+        assert_eq!(main.subject, "main moves on");
+        assert_eq!((main.ahead, main.behind), (Some(0), Some(0)));
+        let login = by("feature/login");
+        assert!(!login.current && !login.main_checkout && !login.clusia);
+        let at = std::fs::canonicalize(login.worktree.as_deref().unwrap()).unwrap();
+        assert_eq!(at, std::fs::canonicalize(&linked).unwrap());
+        assert_eq!((login.ahead, login.behind), (Some(2), Some(1)));
+        assert_eq!(login.sha, sh(&repo, &["rev-parse", "feature/login"]));
+        assert!(login.committed > 1_600_000_000);
+        assert!(by("in-clusia").clusia, "Clúsia's checkout is marked");
+        assert_eq!(by("fix/typo").worktree, None);
+
+        let from_linked = local_branches(&linked, None, None).await.unwrap();
+        let current: Vec<&str> = from_linked
+            .iter()
+            .filter(|b| b.current)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(
+            current,
+            ["feature/login"],
+            "the branch checked out where it was named"
+        );
+        assert!(
+            from_linked.iter().all(|b| b.ahead.is_none()),
+            "no base, no counts"
+        );
+        assert!(
+            local_branches(&repo, Some("nope"), None).await.is_ok(),
+            "an unknown base only drops the counts"
+        );
+    }
+
+    #[test]
+    fn porcelain_worktrees_parse() {
+        let out = "worktree /Users/octo/widgets\nHEAD 1111\nbranch refs/heads/main\n\nworktree /Users/octo/w2\nHEAD 2222\ndetached\n\nworktree /Users/octo/w3\nHEAD 3333\nbranch refs/heads/feature/login\nlocked\n";
+        let trees = parse_worktrees(out);
+        assert_eq!(trees.len(), 3);
+        assert!(trees[0].main && !trees[1].main);
+        assert_eq!(trees[0].branch.as_deref(), Some("main"));
+        assert_eq!(trees[1].branch, None);
+        assert_eq!(trees[2].branch.as_deref(), Some("feature/login"));
+        assert_eq!(trees[2].path, "/Users/octo/w3");
     }
 
     #[test]

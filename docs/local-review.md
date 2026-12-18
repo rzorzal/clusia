@@ -97,20 +97,64 @@ It lives on `open` rather than as a new `review` subcommand because opening is w
 `clusia open` is already "start reviewing this", and `--branch` only changes where the change
 comes from.
 
+    clusia branches [<repository path>] [--json]
+
+lists the branches to pick from, in the palette's order (below):
+
+    ~/Repos/widgets · compared with main
+    * main            5h ago · main checkout ~/Repos/widgets · Merge pull request #41 from octo/fix-cache
+      feature/login   2h ago · ↑3 ↓1 · worktree ~/Repos/widgets-login · feat: keep the session across restarts
+      feature/search  20h ago · ↑7 ↓2 · feat: search widgets by tag
+    … and 9 more, the least recently committed
+    Review one with: clusia open --branch <name> <path>
+
+`*` is the branch checked out at the path given; `↑ahead ↓behind` counts commits against the
+default branch. A branch checked out in one of Clúsia's own review checkouts says *Clúsia's review
+checkout* rather than a worktree of yours. `--json` prints the daemon's list as it is.
+
 ## App
 
-The `+` palette takes a repository path and a branch: `~/Repos/widgets feature/login`, or
-`~/Repos/widgets main...feature/login` to name the base. The row reads *feature/login compared
-with main in /Users/octo/Repos/widgets — nothing is sent to GitHub*, noted *local branch*.
-Enter asks the daemon to name the review (`AddLocalReview`) and the window opens it like any
-other; a branch that does not exist comes back as a warning toast with the daemon's reason.
-A saved local review shows in the palette's matches like any saved review.
+Type or paste a repository path (`/…` or `~/…`, any folder inside the repository) into the `+`
+palette and it lists that repository's local branches at once, so you pick one instead of typing
+it:
+
+- **Order**: the branch checked out at that path first, then the branches checked out in one of
+  your worktrees, then the rest by their last commit (newest first). The default branch, the
+  base, is left out: it cannot be compared with itself.
+- **Each row**: the branch name; its last commit's subject on one line, cut at the row's width
+  (it is the repository's text, shown as plain text with control characters escaped); then its
+  age, how far it is from the base (`↑3 ↓1 on main`) and where it is checked out (`checked out in
+  ~/Repos/widgets-login`). The note on the right says *current branch*, *worktree*, *main
+  checkout*, *Clúsia* (one of Clúsia's own review checkouts) or *local branch*.
+- **The line above** says what the list holds: *15 local branches in ~/Repos/widgets, compared
+  with main; type base...branch for another*, and, past 200 branches, how many of the least
+  recent are not listed. While the daemon reads, it says *Reading the branches of …*; a path
+  that is not in a repository says so there.
+- **Typing more** after the path filters the rows by name (`~/Repos/widgets login`), an exact
+  name first. When nothing matches, or some branches were left out of the list, the name as
+  typed is offered last, as before.
+- **Picking** a row (Enter or a click) opens it against the default branch: the daemon names
+  the review (`AddLocalReview`) and the window opens it like any other. `~/Repos/widgets
+  main...feature/login` still names another base and offers that one row.
+
+A branch that does not exist comes back as a warning toast with the daemon's reason. A saved
+local review shows in the palette's matches like any saved review.
+
+The palette asks the daemon once per path typed (`ListLocalBranches`), and keeps the last answer;
+`--demo --scene palette-branches` shows it with demo data.
 
 ## Protocol
 
 - `AddLocalReview { path, branch, base? }` → `Reply::Local(LocalReview)`. `path` must be
   absolute. Refused with `bad_request` when the path is not in a repository, the branch or the
   base does not exist, no base can be found, or the branch is its own base.
+- `ListLocalBranches { path }` → `Reply::Branches(LocalBranches)`: `repo` (the top level),
+  `base` (the default branch, `None` when there is none), `branches` and `left_out`. Each
+  `LocalBranch` has `name`, `sha`, `committed` (seconds), `subject`, `worktree` (absolute, when
+  checked out), `main_checkout`, `clusia`, `current`, and `ahead`/`behind` against the base when
+  git can count them (2.41 and later). The daemon reads them with `git for-each-ref refs/heads`
+  and `git worktree list --porcelain`, sorts them as above and keeps 200. `path` must be
+  absolute; `bad_request` when it is not in a repository.
 - `OpenReview`, `PrepareWorktree`, `GetDiff`, `GetConversation` and the draft commands accept a
   local ref and read the repository instead of GitHub. An unknown local ref is `not_found` and
   says to name the branch again.
@@ -133,8 +177,8 @@ A saved local review shows in the palette's matches like any saved review.
 
 ## Follow-ups
 
-- A picker in the app: choose a repository from the configured roots and a branch from a list,
-  instead of typing a path.
+- Offer the repositories under the configured roots in the palette, so the path need not be
+  typed either.
 - `--branch` on the other commands (`clusia ask --branch …`), so the long ref need not be copied.
 - Show local reviews in Home with their branch and base, and a *Local* badge on their tab.
 - Watch the branch (a file watcher on the ref, or a check on focus) instead of waiting for the

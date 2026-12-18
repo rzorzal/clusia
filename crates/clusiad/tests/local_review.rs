@@ -205,3 +205,69 @@ async fn a_branch_or_base_that_does_not_exist_is_refused() {
     assert!(message.contains("clusia open --branch"), "{message}");
     d.stop().await;
 }
+
+#[tokio::test]
+async fn the_branches_of_a_repository_list_the_current_one_first_and_say_where_they_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo(tmp.path());
+    sh(&repo, &["branch", "fix/typo", "main~1"]);
+    let linked = tmp.path().join("widgets-login");
+    sh(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "feature/login",
+        ],
+    );
+    let d = TestDaemon::start().await;
+    let mut c = d.client().await;
+
+    let list = match c
+        .request(Command::ListLocalBranches {
+            path: repo.display().to_string(),
+        })
+        .await
+        .unwrap()
+    {
+        Reply::Branches(list) => list,
+        other => panic!("expected Branches, got {other:?}"),
+    };
+    let names: Vec<&str> = list.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["main", "feature/login", "fix/typo"]);
+    assert_eq!(list.base.as_deref(), Some("main"));
+    assert_eq!(list.left_out, 0);
+    let main = &list.branches[0];
+    assert!(main.current && main.main_checkout);
+    let login = &list.branches[1];
+    assert_eq!((login.ahead, login.behind), (Some(2), Some(1)));
+    assert_eq!(login.subject, "feat: check the session");
+    assert_eq!(
+        std::fs::canonicalize(login.worktree.as_deref().unwrap()).unwrap(),
+        std::fs::canonicalize(&linked).unwrap()
+    );
+    assert_eq!(list.branches[2].worktree, None);
+
+    let not_a_repo = tmp.path().join("plain");
+    std::fs::create_dir_all(&not_a_repo).unwrap();
+    let (code, message) = refused(
+        c.request(Command::ListLocalBranches {
+            path: not_a_repo.display().to_string(),
+        })
+        .await,
+    );
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert!(
+        message.contains("is not inside a git repository"),
+        "{message}"
+    );
+    let (code, _) = refused(
+        c.request(Command::ListLocalBranches {
+            path: "widgets".into(),
+        })
+        .await,
+    );
+    assert_eq!(code, ErrorCode::BadRequest);
+}

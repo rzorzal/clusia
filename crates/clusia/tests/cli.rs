@@ -630,6 +630,29 @@ mod review_flow {
         );
         let o = h.clusia(&["open", "--base", "main", "acme/widgets#7"]);
         assert_eq!(o.status.code(), Some(2), "--base needs --branch");
+
+        let o = h.clusia(&["branches", repo_arg]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let out = stdout(&o);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].ends_with("widgets · compared with main"), "{out}");
+        assert!(lines[1].starts_with("* main  "), "{out}");
+        assert!(lines[2].starts_with("  feature/login  "), "{out}");
+        assert!(lines[2].contains("↑1 ↓0 · feat: log in"), "{out}");
+        let o = h.clusia(&["--json", "branches", repo_arg]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        assert_eq!(v["base"], "main");
+        assert_eq!(v["branches"][0]["name"], "main");
+        assert_eq!(v["branches"][0]["current"], true);
+        assert_eq!(v["branches"][1]["ahead"], 1);
+        let o = h.clusia(&["branches", tmp.path().to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("is not inside a git repository"),
+            "{}",
+            stderr(&o)
+        );
     }
 
     /// origin.git with main, plus PR #7 whose feature.txt is "one\ntwo\nthree\n". Returns (origin, base, head).

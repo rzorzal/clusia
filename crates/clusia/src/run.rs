@@ -107,6 +107,7 @@ pub async fn run(
             }
             None => review::open(paths, home, pr.as_deref().unwrap_or_default()).await,
         },
+        Command::Branches { path } => crate::branches::branches(paths, home, path.as_deref()).await,
         Command::Review(cmd) => review::run(paths, home, cmd).await,
         Command::Activity => review::activity(paths, home).await,
         Command::Ask { pr, text } => agent::ask(paths, home, &pr, &text, json).await,

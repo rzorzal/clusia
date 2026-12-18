@@ -4,10 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clusia_core::{FileDiff, LocalReview, PrConversation, PrDetail, PrRef, PrSummary};
+use clusia_core::{
+    FileDiff, LocalBranches, LocalReview, MAX_LISTED_BRANCHES, PrConversation, PrDetail, PrRef,
+    PrSummary,
+};
 use clusia_git::{
     LocalCommit, base_tip, branch_files, branch_head, commits_between, default_base,
-    ensure_worktree, merge_base, toplevel,
+    ensure_worktree, local_branches, merge_base, toplevel,
 };
 use clusia_protocol::{ErrorCode, LoadStepKind, Outcome, ProtocolError, Reply, StepStatus};
 use clusia_store::{load_local_reviews, save_local_reviews};
@@ -76,6 +79,33 @@ pub(crate) async fn add(shared: &Shared, path: &str, branch: &str, base: Option<
     match list.get(&pr) {
         Some(entry) => Outcome::Ok(Reply::Local(entry.clone())),
         None => internal(format!("{pr} was not kept")),
+    }
+}
+
+/// `ListLocalBranches`: the local branches of the repository at `path`, the current one first,
+/// then those checked out in the user's worktrees, then the rest by their last commit; at most
+/// [`MAX_LISTED_BRANCHES`]. Clúsia's own review checkouts are marked as such.
+pub(crate) async fn branches(shared: &Shared, path: &str) -> Outcome {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return bad_request(format!("{} is not an absolute path", path.display()));
+    }
+    let repo = match toplevel(path).await {
+        Ok(top) => tokio::fs::canonicalize(&top).await.unwrap_or(top),
+        Err(_) => {
+            return bad_request(format!("{} is not inside a git repository", path.display()));
+        }
+    };
+    let base = default_base(&repo).await;
+    let worktrees_dir = shared.paths.worktrees_dir();
+    match local_branches(path, base.as_deref(), Some(&worktrees_dir)).await {
+        Ok(all) => Outcome::Ok(Reply::Branches(LocalBranches::listed(
+            repo.display().to_string(),
+            base,
+            all,
+            MAX_LISTED_BRANCHES,
+        ))),
+        Err(e) => git_error(format!("cannot list the branches: {e}")),
     }
 }
 

@@ -58,6 +58,87 @@ impl LocalReviews {
     }
 }
 
+/// The most branches [`LocalBranches::listed`] keeps; the rest are counted in `left_out`.
+pub const MAX_LISTED_BRANCHES: usize = 200;
+
+/// A local branch of a repository, as the branch picker lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBranch {
+    /// The short name (`feature/login`).
+    pub name: String,
+    pub sha: String,
+    /// The tip's committer date, seconds since the epoch.
+    pub committed: i64,
+    /// The tip's subject, as written in the repository: untrusted text.
+    pub subject: String,
+    /// The worktree it is checked out in, absolute; `None` when no worktree has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The worktree is the repository's main checkout rather than a linked one.
+    #[serde(default)]
+    pub main_checkout: bool,
+    /// The worktree is one of Clúsia's own review checkouts.
+    #[serde(default)]
+    pub clusia: bool,
+    /// The branch checked out where the repository was named.
+    #[serde(default)]
+    pub current: bool,
+    /// Commits the branch has that the base does not; `None` when not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u32>,
+    /// Commits the base has that the branch does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u32>,
+}
+
+impl LocalBranch {
+    /// Checked out in a worktree the user made: the main checkout or a linked one, not Clúsia's.
+    pub fn in_user_worktree(&self) -> bool {
+        self.worktree.is_some() && !self.clusia
+    }
+}
+
+/// A repository's local branches, in the order the picker shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocalBranches {
+    /// The repository's top-level directory, absolute.
+    pub repo: String,
+    /// The branch a picked branch is compared with, and ahead/behind are counted against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub branches: Vec<LocalBranch>,
+    /// Branches past [`MAX_LISTED_BRANCHES`], the least recently committed.
+    #[serde(default)]
+    pub left_out: usize,
+}
+
+impl LocalBranches {
+    /// The current branch first, then the branches checked out in the user's worktrees, then
+    /// the rest; newest commit first within each, then by name. At most `cap` are kept.
+    pub fn listed(
+        repo: String,
+        base: Option<String>,
+        mut branches: Vec<LocalBranch>,
+        cap: usize,
+    ) -> Self {
+        branches.sort_by(|a, b| {
+            let rank = |b: &LocalBranch| (!b.current, !b.in_user_worktree());
+            rank(a)
+                .cmp(&rank(b))
+                .then(b.committed.cmp(&a.committed))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let left_out = branches.len().saturating_sub(cap);
+        branches.truncate(cap);
+        Self {
+            repo,
+            base,
+            branches,
+            left_out,
+        }
+    }
+}
+
 /// A repository directory's name as the `repo` of a [`PrRef`]: characters a GitHub repository
 /// name cannot hold become `-`, and a name with nothing left is `repo`.
 pub fn local_repo_name(dir_name: &str) -> String {
@@ -105,6 +186,66 @@ mod tests {
             third.number,
             LOCAL_FIRST + 2,
             "a forgotten number stays taken"
+        );
+    }
+
+    fn branch(name: &str, committed: i64) -> LocalBranch {
+        LocalBranch {
+            name: name.into(),
+            sha: "a".repeat(40),
+            committed,
+            subject: String::new(),
+            worktree: None,
+            main_checkout: false,
+            clusia: false,
+            current: false,
+            ahead: None,
+            behind: None,
+        }
+    }
+
+    #[test]
+    fn the_current_branch_leads_then_worktrees_then_the_newest() {
+        let mut current = branch("main", 10);
+        current.current = true;
+        current.worktree = Some("/Users/octo/widgets".into());
+        current.main_checkout = true;
+        let mut linked = branch("feature/login", 20);
+        linked.worktree = Some("/Users/octo/widgets-login".into());
+        let mut theirs = branch("review", 90);
+        theirs.worktree = Some("/Users/octo/Library/clusia/worktrees/x".into());
+        theirs.clusia = true;
+        let all = vec![
+            branch("old", 5),
+            theirs,
+            branch("fresh", 80),
+            linked,
+            current,
+            branch("also-fresh", 80),
+        ];
+        let listed = LocalBranches::listed("/r".into(), Some("main".into()), all.clone(), 200);
+        let names: Vec<&str> = listed.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "main",
+                "feature/login",
+                "review",
+                "also-fresh",
+                "fresh",
+                "old"
+            ],
+            "a branch in Clúsia's worktree is not one of the user's"
+        );
+        assert_eq!(listed.left_out, 0);
+        let capped = LocalBranches::listed("/r".into(), None, all, 4);
+        assert_eq!(capped.branches.len(), 4);
+        assert_eq!(capped.left_out, 2);
+        assert_eq!(capped.branches.last().unwrap().name, "also-fresh");
+        let json = serde_json::to_string(&capped).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LocalBranches>(&json).unwrap(),
+            capped
         );
     }
 

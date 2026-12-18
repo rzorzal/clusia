@@ -60,6 +60,13 @@ pub enum Command {
         #[arg(long, requires = "branch", value_name = "BRANCH")]
         base: Option<String>,
     },
+    /// List the local branches of a repository on this Mac, to review one with
+    /// `clusia open --branch`: the current branch first, then the ones checked out in a
+    /// worktree, then the rest by their last commit.
+    Branches {
+        /// The repository's path, or any folder inside it (the current directory when left out).
+        path: Option<String>,
+    },
     /// Work on a review's draft and publish it.
     #[command(subcommand)]
     Review(ReviewCommand),

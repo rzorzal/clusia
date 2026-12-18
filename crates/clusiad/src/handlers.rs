@@ -94,6 +94,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         Command::AddLocalReview { path, branch, base } => {
             local::add(shared, &path, &branch, base.as_deref()).await
         }
+        Command::ListLocalBranches { path } => local::branches(shared, &path).await,
         Command::OpenReview { pr } => reviews::open(shared, client, &pr).await,
         Command::GetReview { pr } => reviews::get(shared, &pr).await,
         Command::GetCachedReview { pr } => reviews::cached(shared, &pr).await,

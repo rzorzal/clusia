@@ -58,7 +58,9 @@ pub use draft::{
 };
 pub use editor::{EditorError, editor_argv};
 pub use hidden::{HiddenComments, HiddenState};
-pub use local::{LocalReview, LocalReviews, local_repo_name};
+pub use local::{
+    LocalBranch, LocalBranches, LocalReview, LocalReviews, MAX_LISTED_BRANCHES, local_repo_name,
+};
 pub use media::{MAX_MEDIA_BYTES, MediaKind};
 pub use notify::OpenTarget;
 pub use paths::{LAUNCH_AGENT_FILE, Paths, PathsError};

@@ -20,7 +20,8 @@ pub use discover::{
 };
 pub use grep::{GrepCaps, GrepHit, GrepResult, grep_words};
 pub use local::{
-    LocalCommit, base_tip, branch_files, branch_head, commits_between, default_base, toplevel,
+    LocalCommit, WorktreeEntry, base_tip, branch_files, branch_head, commits_between,
+    current_branch, default_base, local_branches, parse_worktrees, toplevel, worktrees,
 };
 pub use remote::{RepoId, parse_remote};
 pub use run::{GitError, git, git_with_timeout};
