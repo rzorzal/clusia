@@ -2933,6 +2933,7 @@ mod tests_against_a_scripted_daemon {
                 hint: None,
                 state: StepState::Missing,
                 approved: false,
+                tail: None,
             }],
             commands: Vec::new(),
             commands_approved: false,
@@ -2991,6 +2992,7 @@ mod tests_against_a_scripted_daemon {
                 hint: hint.map(String::from),
                 state,
                 approved: false,
+                tail: None,
             }],
             commands: Vec::new(),
             commands_approved: false,
@@ -5078,6 +5080,7 @@ mod system_against_a_scripted_daemon {
             hint: None,
             state,
             approved: false,
+            tail: None,
         }
     }
 

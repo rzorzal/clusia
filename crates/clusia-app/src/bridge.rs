@@ -29,6 +29,7 @@ use clusia_core::functions::{
 };
 use clusia_core::revalidation::{self, Revalidation};
 use clusia_core::story::StoryVersion;
+use clusia_core::system::{LogTail, SendResult, SystemView};
 use clusia_core::tests::{
     Approve, DiskReport, StepState, TestCaseResult, TestEngineInfo, TestRun, TestScope, TestsView,
 };
@@ -58,6 +59,7 @@ use crate::screens::review::revalidation::Revalidations;
 use crate::screens::review::story::model::Stories;
 use crate::screens::review::tests_tab::cockpit::CockpitModels;
 use crate::screens::review::tests_tab::functions::FunctionsModels;
+use crate::screens::review::tests_tab::system::SystemModels;
 use crate::screens::review::tests_tab::{TestMachine, TestsModels};
 use crate::snapshot::{self, GiphyKey, Refresh, Snapshot};
 use crate::tab_memory::TabsRestored;
@@ -481,6 +483,45 @@ pub enum Ask {
         item: Option<ItemRef>,
         ask: CopilotAsk,
     },
+    /// The system of a review: `SystemTell::Loaded`.
+    GetSystem(PrRef),
+    /// Starts the system approved for `recipe_hash`; it stops when the window quits:
+    /// `SystemTell::Loaded`.
+    StartSystem {
+        pr: PrRef,
+        recipe_hash: String,
+    },
+    /// `SystemTell::Loaded`.
+    StopSystem(PrRef),
+    /// `SystemTell::Loaded`.
+    RestartSystem {
+        pr: PrRef,
+        recipe_hash: String,
+    },
+    /// Allows or refuses the system outbound network for the review: `SystemTell::Loaded`.
+    SetSystemNetwork {
+        pr: PrRef,
+        allowed: bool,
+        recipe_hash: String,
+    },
+    /// The last `lines` lines of one process's log: `SystemTell::Tail`.
+    GetSystemLogs {
+        pr: PrRef,
+        process: String,
+        lines: u32,
+    },
+    /// Sends one endpoint to the running system, on a connection of its own:
+    /// `SystemTell::Sent`.
+    SendEndpoint {
+        pr: PrRef,
+        endpoint: String,
+    },
+    /// Has the agent read the changed endpoints; the view follows on topic `tests`:
+    /// `SystemTell::Acked`.
+    WriteEndpoints(PrRef),
+    /// Has the agent fix a start that failed or a system that is unhealthy:
+    /// `SystemTell::Acked`.
+    FixSystem(PrRef),
 }
 
 /// Which tests ask a refusal or a click belongs to.
@@ -743,6 +784,100 @@ impl CockpitTell {
                 points,
             },
             Event::CockpitRound { pr, run, result } => CockpitTell::Round { pr, run, result },
+            _ => return None,
+        })
+    }
+}
+
+/// Which system ask a refusal or an answer belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemAskKind {
+    Load,
+    Start,
+    Stop,
+    Restart,
+    Network,
+    Logs,
+    Send,
+    Write,
+    Fix,
+}
+
+impl SystemAskKind {
+    /// Whether the ask only reads: a refusal of one says nothing in a toast.
+    pub fn reads(self) -> bool {
+        matches!(self, SystemAskKind::Load | SystemAskKind::Logs)
+    }
+}
+
+/// What the system of a review did, from the daemon's events and the answers to the system
+/// asks. Every ask gets exactly one answer tell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemTell {
+    /// A reply that carries the view: a read, a start, a stop, a restart or a network change.
+    Loaded {
+        pr: PrRef,
+        kind: SystemAskKind,
+        view: Box<SystemView>,
+    },
+    /// The event: something changed on the daemon's side.
+    Changed { pr: PrRef, view: Box<SystemView> },
+    /// New lines of one process's log.
+    Logs {
+        pr: PrRef,
+        process: String,
+        first: u64,
+        lines: Vec<String>,
+        skipped: u32,
+    },
+    /// The answer to `GetSystemLogs`.
+    Tail { pr: PrRef, tail: Box<LogTail> },
+    /// The answer to `SendEndpoint`.
+    Sent { pr: PrRef, result: Box<SendResult> },
+    /// A write the daemon took; its effect follows as an event.
+    Acked { pr: PrRef, kind: SystemAskKind },
+    /// An ask that did not go through: its control is free again. `target` is the endpoint of
+    /// a Send and the process of a log read.
+    Refused {
+        pr: PrRef,
+        kind: SystemAskKind,
+        target: Option<String>,
+        message: String,
+    },
+}
+
+impl SystemTell {
+    pub fn pr(&self) -> &PrRef {
+        match self {
+            SystemTell::Loaded { pr, .. }
+            | SystemTell::Changed { pr, .. }
+            | SystemTell::Logs { pr, .. }
+            | SystemTell::Tail { pr, .. }
+            | SystemTell::Sent { pr, .. }
+            | SystemTell::Acked { pr, .. }
+            | SystemTell::Refused { pr, .. } => pr,
+        }
+    }
+
+    /// The tell for a system event of the pull request's side; `None` for every other event,
+    /// main's log batches included.
+    pub fn from_event(event: &Event) -> Option<SystemTell> {
+        Some(match event.clone() {
+            Event::SystemChanged { pr, view } => SystemTell::Changed { pr, view },
+            Event::SystemLogs {
+                pr,
+                side: RunSide::Pr,
+                process,
+                first,
+                lines,
+                skipped,
+            } => SystemTell::Logs {
+                pr,
+                process,
+                first,
+                lines,
+                skipped,
+            },
             _ => return None,
         })
     }
@@ -1406,6 +1541,8 @@ pub enum Tell {
     Functions(FunctionsTell),
     /// What the review's QA cockpit did.
     Cockpit(CockpitTell),
+    /// What the review's system did.
+    System(SystemTell),
     /// What the test runs keep on this machine, or why that is not known.
     TestDisk(Result<DiskReport, String>),
     /// The engine and the sandbox the tests would use, or why that is not known.
@@ -1762,6 +1899,19 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
         Ask::PrepareMain { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::PrepareMain),
         Ask::RunCockpit { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Run),
         Ask::AskCopilot { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Copilot),
+        ask @ (Ask::GetSystem(_)
+        | Ask::StartSystem { .. }
+        | Ask::StopSystem(_)
+        | Ask::RestartSystem { .. }
+        | Ask::SetSystemNetwork { .. }
+        | Ask::GetSystemLogs { .. }
+        | Ask::SendEndpoint { .. }
+        | Ask::WriteEndpoints(_)
+        | Ask::FixSystem(_)) => {
+            if let Some((_, pr, kind, target)) = system_command(ask.clone()) {
+                system_not_sent(teller, &pr, kind, target);
+            }
+        }
         Ask::GetTestDisk => teller.send(Tell::TestDisk(Err("Not connected to clusiad".into()))),
         Ask::CleanUpTests { .. } => {
             teller.send(Tell::Notice {
@@ -1958,6 +2108,8 @@ async fn follow(
                 teller.send(Tell::Functions(tell));
             } else if let Some(tell) = CockpitTell::from_event(other) {
                 teller.send(Tell::Cockpit(tell));
+            } else if let Some(tell) = SystemTell::from_event(other) {
+                teller.send(Tell::System(tell));
             }
         }
     }
@@ -2222,6 +2374,14 @@ async fn answer(
         | Ask::PrepareMain { .. }
         | Ask::RunCockpit { .. }
         | Ask::AskCopilot { .. } => cockpit_ask(client, teller, ask).await?,
+        Ask::GetSystem(_)
+        | Ask::StartSystem { .. }
+        | Ask::StopSystem(_)
+        | Ask::RestartSystem { .. }
+        | Ask::SetSystemNetwork { .. }
+        | Ask::GetSystemLogs { .. }
+        | Ask::WriteEndpoints(_)
+        | Ask::FixSystem(_) => system_ask(client, teller, ask).await?,
         Ask::LoadConversation(pr) => match client
             .request(Command::GetConversation { pr: pr.clone() })
             .await
@@ -3051,12 +3211,14 @@ async fn work(socket: PathBuf, teller: Teller, open: OpenSet, ask: Ask) {
         | Ask::GetTestDisk
         | Ask::CleanUpTests { .. }
         | Ask::CheckTestEngine { .. }) => tests_on_worker(&socket, &teller, ask).await,
+        ask @ Ask::SendEndpoint { .. } => system_on_worker(&socket, &teller, ask).await,
         _ => {}
     }
 }
 
 /// The asks that run on a connection of their own, so the main one keeps reading events and a
-/// `StopTests` is never queued behind a slow ask.
+/// `StopTests` or a `StopSystem` is never queued behind a slow ask: a Send may wait 30 s for the
+/// system to answer.
 fn on_worker(ask: &Ask) -> bool {
     matches!(
         ask,
@@ -3069,6 +3231,7 @@ fn on_worker(ask: &Ask) -> bool {
             | Ask::GetTestDisk
             | Ask::CleanUpTests { .. }
             | Ask::CheckTestEngine { .. }
+            | Ask::SendEndpoint { .. }
     )
 }
 
@@ -3481,6 +3644,183 @@ fn cockpit_refused(teller: &Teller, pr: &PrRef, kind: CockpitAskKind, message: S
 /// A cockpit ask that cannot go: the refusal frees its control, and a write says so in a toast.
 fn cockpit_not_sent(teller: &Teller, pr: &PrRef, kind: CockpitAskKind) {
     cockpit_refused(teller, pr, kind, NOT_SENT.into());
+}
+
+/// The command a system ask is, with the review it is about, the kind its answer waits for and
+/// what it targets (the endpoint of a Send, the process of a log read); `None` for the other
+/// asks. Every command is the pull request's side, and a start never keeps the system past the
+/// window.
+fn system_command(ask: Ask) -> Option<(Command, PrRef, SystemAskKind, Option<String>)> {
+    let side = RunSide::Pr;
+    Some(match ask {
+        Ask::GetSystem(pr) => (
+            Command::GetSystem { pr: pr.clone() },
+            pr,
+            SystemAskKind::Load,
+            None,
+        ),
+        Ask::StartSystem { pr, recipe_hash } => (
+            Command::StartSystem {
+                pr: pr.clone(),
+                side,
+                recipe_hash,
+                keep: false,
+            },
+            pr,
+            SystemAskKind::Start,
+            None,
+        ),
+        Ask::StopSystem(pr) => (
+            Command::StopSystem {
+                pr: pr.clone(),
+                side,
+            },
+            pr,
+            SystemAskKind::Stop,
+            None,
+        ),
+        Ask::RestartSystem { pr, recipe_hash } => (
+            Command::RestartSystem {
+                pr: pr.clone(),
+                side,
+                recipe_hash,
+            },
+            pr,
+            SystemAskKind::Restart,
+            None,
+        ),
+        Ask::SetSystemNetwork {
+            pr,
+            allowed,
+            recipe_hash,
+        } => (
+            Command::SetSystemNetwork {
+                pr: pr.clone(),
+                allowed,
+                recipe_hash,
+            },
+            pr,
+            SystemAskKind::Network,
+            None,
+        ),
+        Ask::GetSystemLogs { pr, process, lines } => (
+            Command::GetSystemLogs {
+                pr: pr.clone(),
+                side,
+                process: process.clone(),
+                lines,
+            },
+            pr,
+            SystemAskKind::Logs,
+            Some(process),
+        ),
+        Ask::SendEndpoint { pr, endpoint } => (
+            Command::SendEndpoint {
+                pr: pr.clone(),
+                side,
+                endpoint: endpoint.clone(),
+            },
+            pr,
+            SystemAskKind::Send,
+            Some(endpoint),
+        ),
+        Ask::WriteEndpoints(pr) => (
+            Command::WriteEndpoints { pr: pr.clone() },
+            pr,
+            SystemAskKind::Write,
+            None,
+        ),
+        Ask::FixSystem(pr) => (
+            Command::FixSystem { pr: pr.clone() },
+            pr,
+            SystemAskKind::Fix,
+            None,
+        ),
+        _ => return None,
+    })
+}
+
+/// The tell a reply to a system ask becomes; a reply the ask does not expect is a refusal.
+fn system_tell(
+    pr: &PrRef,
+    kind: SystemAskKind,
+    target: Option<String>,
+    reply: Reply,
+) -> SystemTell {
+    let pr = pr.clone();
+    match (kind, reply) {
+        (
+            SystemAskKind::Load
+            | SystemAskKind::Start
+            | SystemAskKind::Stop
+            | SystemAskKind::Restart
+            | SystemAskKind::Network,
+            Reply::System(view),
+        ) => SystemTell::Loaded { pr, kind, view },
+        (SystemAskKind::Logs, Reply::SystemLogs(tail)) => SystemTell::Tail { pr, tail },
+        (SystemAskKind::Send, Reply::Sent(result)) => SystemTell::Sent { pr, result },
+        (SystemAskKind::Write | SystemAskKind::Fix, Reply::Ack) => SystemTell::Acked { pr, kind },
+        _ => SystemTell::Refused {
+            pr,
+            kind,
+            target,
+            message: UNEXPECTED_ANSWER.into(),
+        },
+    }
+}
+
+/// One system ask on `client`: the answer becomes the tell the model waits for; a refusal
+/// becomes a `Refused`, with a warning unless the ask only reads. A lost connection is `Err`.
+async fn system_ask(client: &mut Client, teller: &Teller, ask: Ask) -> Result<(), String> {
+    let Some((cmd, pr, kind, target)) = system_command(ask) else {
+        return Ok(());
+    };
+    match client.request(cmd).await {
+        Ok(reply) => teller.send(Tell::System(system_tell(&pr, kind, target, reply))),
+        Err(ClientError::Server(e)) => system_refused(teller, &pr, kind, target, e.message),
+        Err(e) => return Err(lost(e)),
+    }
+    Ok(())
+}
+
+/// A refused system ask: the refusal frees its control, and a write says why in one toast, in
+/// text that is safe to draw.
+fn system_refused(
+    teller: &Teller,
+    pr: &PrRef,
+    kind: SystemAskKind,
+    target: Option<String>,
+    message: String,
+) {
+    if !kind.reads() {
+        teller.send(Tell::Notice {
+            text: clusia_core::printable::printable(&message),
+            warning: true,
+        });
+    }
+    teller.send(Tell::System(SystemTell::Refused {
+        pr: pr.clone(),
+        kind,
+        target,
+        message,
+    }));
+}
+
+/// A system ask that cannot go: the refusal frees its control, and a write says so in a toast.
+fn system_not_sent(teller: &Teller, pr: &PrRef, kind: SystemAskKind, target: Option<String>) {
+    system_refused(teller, pr, kind, target, NOT_SENT.into());
+}
+
+/// A system ask on a connection of its own; one that cannot connect, or whose connection is
+/// lost, is answered as offline so its button frees.
+async fn system_on_worker(socket: &Path, teller: &Teller, ask: Ask) {
+    let reached = match worker(socket).await {
+        Ok(mut client) => system_ask(&mut client, teller, ask.clone()).await.is_ok(),
+        Err(_) => false,
+    };
+    if !reached {
+        offline(&ask, teller);
+    }
 }
 
 fn tests_refused(
@@ -3928,6 +4268,7 @@ pub(crate) struct ReviewModels<'w> {
     tests: ResMut<'w, TestsModels>,
     functions: ResMut<'w, FunctionsModels>,
     cockpit: ResMut<'w, CockpitModels>,
+    systems: ResMut<'w, SystemModels>,
     machine: ResMut<'w, TestMachine>,
 }
 
@@ -3960,6 +4301,7 @@ pub(crate) fn pump(
         mut tests,
         mut functions,
         mut cockpit,
+        mut systems,
         mut machine,
     } = models;
     // Tells are mostly about other things than the tabs, and every rebuild system wakes for a
@@ -4054,6 +4396,7 @@ pub(crate) fn pump(
                 tests.lost();
                 functions.lost();
                 cockpit.lost();
+                systems.lost();
                 machine.lost();
             }
             Tell::Quit => {
@@ -4119,6 +4462,7 @@ pub(crate) fn pump(
             }
             // A refused write already said why in its `Notice`.
             Tell::Cockpit(tell) => cockpit.apply(&tell),
+            Tell::System(tell) => systems.apply(&tell),
             Tell::TestDisk(report) => machine.disk_arrived(report),
             Tell::TestEngine(info) => machine.engine_arrived(info),
             Tell::Diagrams(tell) => diagrams.apply(&tell),
@@ -4198,6 +4542,7 @@ pub(crate) fn demo_answers(
     mut redraw: MessageWriter<RequestRedraw>,
     mut rule_granted: Local<bool>,
     mut cockpit_written: Local<HashSet<PrRef>>,
+    mut systems: Local<HashMap<PrRef, SystemView>>,
 ) {
     if asks.recorded.is_empty() {
         return;
@@ -4719,6 +5064,26 @@ pub(crate) fn demo_answers(
                     CockpitAskKind::Copilot,
                 );
             }
+            ask @ (Ask::GetSystem(_)
+            | Ask::StartSystem { .. }
+            | Ask::StopSystem(_)
+            | Ask::RestartSystem { .. }
+            | Ask::SetSystemNetwork { .. }
+            | Ask::GetSystemLogs { .. }
+            | Ask::SendEndpoint { .. }
+            | Ask::WriteEndpoints(_)
+            | Ask::FixSystem(_)) => {
+                let ready = |pr: &PrRef| tabs.0.get(pr).and_then(|t| t.ready()).is_some();
+                demo_system_answer(
+                    &mut systems,
+                    &mut toasts,
+                    &time,
+                    &mut tells,
+                    now,
+                    ask,
+                    ready,
+                );
+            }
             Ask::RunCockpit { pr, .. } => {
                 demo_toast(&mut toasts, &time);
                 tells.push(Tell::Cockpit(CockpitTell::Refused {
@@ -4805,6 +5170,91 @@ fn demo_toast(toasts: &mut Toasts, time: &Time) {
         warning: false,
         until: time.elapsed_secs_f64() + TOAST_SECS,
     });
+}
+
+/// A system ask in demo mode, answered from the demo system each review holds (not started at
+/// first): a start or a restart runs it, a stop stops it, a network change flips it, a Send
+/// answers and becomes the endpoint's last result. The agent's turns only toast. Nothing waits
+/// for a timer.
+#[allow(clippy::too_many_arguments)]
+fn demo_system_answer(
+    systems: &mut HashMap<PrRef, SystemView>,
+    toasts: &mut Toasts,
+    time: &Time,
+    tells: &mut Vec<Tell>,
+    now: i64,
+    ask: Ask,
+    ready: impl Fn(&PrRef) -> bool,
+) {
+    use clusia_core::system::{StopWhy, SystemState};
+    use fixture::DemoSystem;
+    let Some((_, pr, kind, target)) = system_command(ask.clone()) else {
+        return;
+    };
+    if kind == SystemAskKind::Load && !ready(&pr) {
+        tells.push(Tell::System(SystemTell::Refused {
+            pr,
+            kind,
+            target,
+            message: DEMO_NOT_SENT.into(),
+        }));
+        return;
+    }
+    let held = systems
+        .entry(pr.clone())
+        .or_insert_with(|| fixture::demo_system(now, DemoSystem::Idle));
+    let loaded = |pr: PrRef, view: &SystemView| {
+        Tell::System(SystemTell::Loaded {
+            pr,
+            kind,
+            view: Box::new(view.clone()),
+        })
+    };
+    match ask {
+        Ask::GetSystem(_) => tells.push(loaded(pr, held)),
+        Ask::StartSystem { .. } | Ask::RestartSystem { .. } => {
+            let network = held.network;
+            *held = fixture::demo_system(now, DemoSystem::Running);
+            held.network = network;
+            tells.push(loaded(pr, held));
+        }
+        Ask::StopSystem(_) => {
+            let network = held.network;
+            *held = fixture::demo_system(now, DemoSystem::Idle);
+            held.network = network;
+            held.state = SystemState::Stopped {
+                why: StopWhy::Reviewer,
+            };
+            tells.push(loaded(pr, held));
+        }
+        Ask::SetSystemNetwork { allowed, .. } => {
+            held.network = allowed;
+            tells.push(loaded(pr, held));
+        }
+        Ask::GetSystemLogs { process, .. } => tells.push(Tell::System(SystemTell::Tail {
+            pr,
+            tail: Box::new(fixture::demo_system_logs(&process)),
+        })),
+        Ask::SendEndpoint { endpoint, .. } => {
+            let result = fixture::demo_send_result(&endpoint, now);
+            if let Some(e) = held.endpoints.list.iter_mut().find(|e| e.id == endpoint) {
+                e.last = Some(result.clone());
+            }
+            tells.push(Tell::System(SystemTell::Sent {
+                pr: pr.clone(),
+                result: Box::new(result),
+            }));
+            tells.push(Tell::System(SystemTell::Changed {
+                pr,
+                view: Box::new(held.clone()),
+            }));
+        }
+        Ask::WriteEndpoints(_) | Ask::FixSystem(_) => {
+            demo_toast(toasts, time);
+            tells.push(Tell::System(SystemTell::Acked { pr, kind }));
+        }
+        _ => {}
+    }
 }
 
 /// A tests write ask in demo mode: the toast, and a refusal so the button is free again.
@@ -5496,6 +5946,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(PermissionQueue::default())
@@ -5549,6 +6000,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(PermissionQueue::default())
@@ -5600,6 +6052,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(demo_queue())
@@ -5666,6 +6119,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(PermissionQueue::default())
@@ -6029,6 +6483,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(PermissionQueue::default())
@@ -6195,6 +6650,7 @@ mod tests {
                 .init_resource::<TestsModels>()
                 .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
                 .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+                .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
                 .init_resource::<TestMachine>()
                 .init_resource::<crate::screens::review::agent::PermissionQueue>()
                 .add_plugins(BridgePlugin {
@@ -6745,6 +7201,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .insert_resource(Clock(Some(1_790_000_000)))
             .insert_resource(PermissionQueue::default())
@@ -6839,6 +7296,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .init_resource::<People>()
             .insert_resource(Clock(Some(1_790_000_000)))
@@ -7264,6 +7722,7 @@ mod tests {
             .init_resource::<TestsModels>()
             .init_resource::<crate::screens::review::tests_tab::functions::FunctionsModels>()
             .init_resource::<crate::screens::review::tests_tab::cockpit::CockpitModels>()
+            .init_resource::<crate::screens::review::tests_tab::system::SystemModels>()
             .init_resource::<TestMachine>()
             .init_resource::<People>()
             .insert_resource(Clock(Some(1_790_000_000)))
@@ -8394,5 +8853,666 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn system_teller() -> (Teller, crossbeam_channel::Receiver<Tell>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (
+            Teller {
+                tx,
+                wake: Arc::new(|| {}),
+            },
+            rx,
+        )
+    }
+
+    fn every_system_ask(pr: &PrRef) -> Vec<Ask> {
+        vec![
+            Ask::GetSystem(pr.clone()),
+            Ask::StartSystem {
+                pr: pr.clone(),
+                recipe_hash: "h".into(),
+            },
+            Ask::StopSystem(pr.clone()),
+            Ask::RestartSystem {
+                pr: pr.clone(),
+                recipe_hash: "h".into(),
+            },
+            Ask::SetSystemNetwork {
+                pr: pr.clone(),
+                allowed: true,
+                recipe_hash: "h".into(),
+            },
+            Ask::GetSystemLogs {
+                pr: pr.clone(),
+                process: "start".into(),
+                lines: 2000,
+            },
+            Ask::SendEndpoint {
+                pr: pr.clone(),
+                endpoint: "POST /oauth/token".into(),
+            },
+            Ask::WriteEndpoints(pr.clone()),
+            Ask::FixSystem(pr.clone()),
+        ]
+    }
+
+    #[test]
+    fn system_events_become_system_tells() {
+        let pr = fixture::demo_pr();
+        let view = SystemView::new("abc");
+        assert_eq!(
+            SystemTell::from_event(&Event::SystemChanged {
+                pr: pr.clone(),
+                view: Box::new(view.clone()),
+            }),
+            Some(SystemTell::Changed {
+                pr: pr.clone(),
+                view: Box::new(view.clone()),
+            })
+        );
+        let logs = |side| Event::SystemLogs {
+            pr: pr.clone(),
+            side,
+            process: "start".into(),
+            first: 7,
+            lines: vec!["a".into()],
+            skipped: 2,
+        };
+        assert_eq!(
+            SystemTell::from_event(&logs(RunSide::Pr)),
+            Some(SystemTell::Logs {
+                pr: pr.clone(),
+                process: "start".into(),
+                first: 7,
+                lines: vec!["a".into()],
+                skipped: 2,
+            })
+        );
+        assert_eq!(SystemTell::from_event(&logs(RunSide::Main)), None);
+        assert_eq!(
+            SystemTell::from_event(&Event::CockpitChanged {
+                pr: pr.clone(),
+                view: Box::new(CockpitView::new("abc")),
+            }),
+            None
+        );
+        assert_eq!(
+            CockpitTell::from_event(&Event::SystemChanged {
+                pr,
+                view: Box::new(view),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn system_replies_become_the_tell_their_ask_waits_for() {
+        let pr = fixture::demo_pr();
+        let view = Box::new(SystemView::new("abc"));
+        for kind in [
+            SystemAskKind::Load,
+            SystemAskKind::Start,
+            SystemAskKind::Stop,
+            SystemAskKind::Restart,
+            SystemAskKind::Network,
+        ] {
+            assert_eq!(
+                system_tell(&pr, kind, None, Reply::System(view.clone())),
+                SystemTell::Loaded {
+                    pr: pr.clone(),
+                    kind,
+                    view: view.clone(),
+                }
+            );
+        }
+        let tail = Box::new(fixture::demo_system_logs("start"));
+        assert_eq!(
+            system_tell(
+                &pr,
+                SystemAskKind::Logs,
+                Some("start".into()),
+                Reply::SystemLogs(tail.clone())
+            ),
+            SystemTell::Tail {
+                pr: pr.clone(),
+                tail
+            }
+        );
+        let result = Box::new(fixture::demo_send_result("POST /oauth/token", 1));
+        assert_eq!(
+            system_tell(
+                &pr,
+                SystemAskKind::Send,
+                Some("POST /oauth/token".into()),
+                Reply::Sent(result.clone())
+            ),
+            SystemTell::Sent {
+                pr: pr.clone(),
+                result
+            }
+        );
+        for kind in [SystemAskKind::Write, SystemAskKind::Fix] {
+            assert_eq!(
+                system_tell(&pr, kind, None, Reply::Ack),
+                SystemTell::Acked {
+                    pr: pr.clone(),
+                    kind
+                }
+            );
+        }
+        assert_eq!(
+            system_tell(&pr, SystemAskKind::Load, None, Reply::Ack),
+            SystemTell::Refused {
+                pr: pr.clone(),
+                kind: SystemAskKind::Load,
+                target: None,
+                message: UNEXPECTED_ANSWER.into(),
+            }
+        );
+        assert_eq!(
+            system_tell(&pr, SystemAskKind::Send, Some("e".into()), Reply::Ack),
+            SystemTell::Refused {
+                pr,
+                kind: SystemAskKind::Send,
+                target: Some("e".into()),
+                message: UNEXPECTED_ANSWER.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn each_system_ask_is_its_command() {
+        let pr = fixture::demo_pr();
+        let side = RunSide::Pr;
+        let want = [
+            (
+                Command::GetSystem { pr: pr.clone() },
+                SystemAskKind::Load,
+                None,
+            ),
+            (
+                Command::StartSystem {
+                    pr: pr.clone(),
+                    side,
+                    recipe_hash: "h".into(),
+                    keep: false,
+                },
+                SystemAskKind::Start,
+                None,
+            ),
+            (
+                Command::StopSystem {
+                    pr: pr.clone(),
+                    side,
+                },
+                SystemAskKind::Stop,
+                None,
+            ),
+            (
+                Command::RestartSystem {
+                    pr: pr.clone(),
+                    side,
+                    recipe_hash: "h".into(),
+                },
+                SystemAskKind::Restart,
+                None,
+            ),
+            (
+                Command::SetSystemNetwork {
+                    pr: pr.clone(),
+                    allowed: true,
+                    recipe_hash: "h".into(),
+                },
+                SystemAskKind::Network,
+                None,
+            ),
+            (
+                Command::GetSystemLogs {
+                    pr: pr.clone(),
+                    side,
+                    process: "start".into(),
+                    lines: 2000,
+                },
+                SystemAskKind::Logs,
+                Some("start".to_string()),
+            ),
+            (
+                Command::SendEndpoint {
+                    pr: pr.clone(),
+                    side,
+                    endpoint: "POST /oauth/token".into(),
+                },
+                SystemAskKind::Send,
+                Some("POST /oauth/token".to_string()),
+            ),
+            (
+                Command::WriteEndpoints { pr: pr.clone() },
+                SystemAskKind::Write,
+                None,
+            ),
+            (
+                Command::FixSystem { pr: pr.clone() },
+                SystemAskKind::Fix,
+                None,
+            ),
+        ];
+        for (ask, (cmd, kind, target)) in every_system_ask(&pr).into_iter().zip(want) {
+            assert_eq!(
+                system_command(ask.clone()),
+                Some((cmd, pr.clone(), kind, target)),
+                "{ask:?}"
+            );
+        }
+        assert_eq!(system_command(Ask::StopTests(pr)), None);
+    }
+
+    #[test]
+    fn no_ask_builds_keep_true() {
+        let pr = fixture::demo_pr();
+        let mut starts = 0;
+        for ask in every_system_ask(&pr) {
+            if let Some((Command::StartSystem { keep, .. }, ..)) = system_command(ask) {
+                assert!(!keep);
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1);
+    }
+
+    #[test]
+    fn offline_system_asks_are_refused_and_reads_say_nothing() {
+        let (teller, rx) = system_teller();
+        let pr = fixture::demo_pr();
+        let refused = |kind, target: Option<&str>| {
+            Tell::System(SystemTell::Refused {
+                pr: pr.clone(),
+                kind,
+                target: target.map(String::from),
+                message: NOT_SENT.into(),
+            })
+        };
+        let notice = Tell::Notice {
+            text: NOT_SENT.into(),
+            warning: true,
+        };
+        assert!(offline(
+            &Ask::StartSystem {
+                pr: pr.clone(),
+                recipe_hash: "h".into()
+            },
+            &teller
+        ));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [notice.clone(), refused(SystemAskKind::Start, None)]
+        );
+        assert!(offline(&Ask::GetSystem(pr.clone()), &teller));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [refused(SystemAskKind::Load, None)]
+        );
+        assert!(offline(
+            &Ask::GetSystemLogs {
+                pr: pr.clone(),
+                process: "start".into(),
+                lines: 2000
+            },
+            &teller
+        ));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [refused(SystemAskKind::Logs, Some("start"))]
+        );
+        assert!(offline(
+            &Ask::SendEndpoint {
+                pr: pr.clone(),
+                endpoint: "e".into()
+            },
+            &teller
+        ));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [notice, refused(SystemAskKind::Send, Some("e"))]
+        );
+        for ask in every_system_ask(&pr) {
+            assert!(offline(&ask, &teller), "{ask:?}");
+        }
+    }
+
+    /// A daemon that takes every connection and answers each command with `answer`; `None`
+    /// never answers.
+    async fn system_daemon(
+        answer: fn(&Command) -> Option<clusia_protocol::Outcome>,
+    ) -> (tempfile::TempDir, PathBuf) {
+        use clusia_protocol::{
+            ClientMessage, MessageReader, PROTOCOL_VERSION, ServerMessage, write_message,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut r = MessageReader::new(r);
+                    let _hello: ClientMessage = r.next().await.unwrap().unwrap();
+                    let welcome = ServerMessage::Welcome {
+                        protocol: PROTOCOL_VERSION,
+                        daemon: "9.9.9".into(),
+                    };
+                    write_message(&mut w, &welcome).await.unwrap();
+                    while let Ok(Some(ClientMessage::Request { id, cmd })) =
+                        r.next::<ClientMessage>().await
+                    {
+                        match answer(&cmd) {
+                            Some(result) => {
+                                write_message(&mut w, &ServerMessage::Response { id, result })
+                                    .await
+                                    .unwrap();
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+                });
+            }
+        });
+        (dir, path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_runs_on_its_own_connection_and_stop_does_not() {
+        use clusia_protocol::Outcome;
+        let pr = fixture::demo_pr();
+        assert!(on_worker(&Ask::SendEndpoint {
+            pr: pr.clone(),
+            endpoint: "e".into()
+        }));
+        for ask in every_system_ask(&pr) {
+            if !matches!(ask, Ask::SendEndpoint { .. }) {
+                assert!(!on_worker(&ask), "{ask:?}");
+            }
+        }
+        let (_dir, socket) = system_daemon(|cmd| match cmd {
+            Command::SendEndpoint { .. } => None,
+            _ => Some(Outcome::Ok(Reply::System(Box::new(SystemView::new("abc"))))),
+        })
+        .await;
+        let (teller, rx) = system_teller();
+        let send_teller = teller.clone();
+        let send_socket = socket.clone();
+        let send = Ask::SendEndpoint {
+            pr: pr.clone(),
+            endpoint: "POST /oauth/token".into(),
+        };
+        let sending = tokio::spawn(async move {
+            system_on_worker(&send_socket, &send_teller, send).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut main = worker(&socket).await.unwrap();
+        system_ask(&mut main, &teller, Ask::StopSystem(pr.clone()))
+            .await
+            .unwrap();
+        let told = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(
+                told,
+                Tell::System(SystemTell::Loaded {
+                    kind: SystemAskKind::Stop,
+                    ..
+                })
+            ),
+            "{told:?}"
+        );
+        assert!(!sending.is_finished(), "the Send is still unanswered");
+        sending.abort();
+    }
+
+    #[tokio::test]
+    async fn a_send_that_cannot_connect_frees_its_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let (teller, rx) = system_teller();
+        let pr = fixture::demo_pr();
+        system_on_worker(
+            &dir.path().join("missing.sock"),
+            &teller,
+            Ask::SendEndpoint {
+                pr: pr.clone(),
+                endpoint: "e".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                Tell::Notice {
+                    text: NOT_SENT.into(),
+                    warning: true
+                },
+                Tell::System(SystemTell::Refused {
+                    pr,
+                    kind: SystemAskKind::Send,
+                    target: Some("e".into()),
+                    message: NOT_SENT.into(),
+                })
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_system_write_toasts_and_a_refused_read_does_not() {
+        use clusia_protocol::Outcome;
+        let (_dir, socket) = system_daemon(|_| {
+            Some(Outcome::Err(ProtocolError::new(
+                ErrorCode::Refused,
+                "Approve the system in the setup plan first",
+            )))
+        })
+        .await;
+        let pr = fixture::demo_pr();
+        let (teller, rx) = system_teller();
+        let mut client = worker(&socket).await.unwrap();
+        system_ask(
+            &mut client,
+            &teller,
+            Ask::StartSystem {
+                pr: pr.clone(),
+                recipe_hash: "h".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let refused = |kind| {
+            Tell::System(SystemTell::Refused {
+                pr: pr.clone(),
+                kind,
+                target: None,
+                message: "Approve the system in the setup plan first".into(),
+            })
+        };
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                Tell::Notice {
+                    text: "Approve the system in the setup plan first".into(),
+                    warning: true
+                },
+                refused(SystemAskKind::Start)
+            ]
+        );
+        system_ask(&mut client, &teller, Ask::GetSystem(pr.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [refused(SystemAskKind::Load)]
+        );
+    }
+
+    fn system_tells(tells: &[Tell]) -> Vec<SystemTell> {
+        tells
+            .iter()
+            .filter_map(|t| match t {
+                Tell::System(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn loaded_state(tell: &SystemTell) -> clusia_core::system::SystemState {
+        match tell {
+            SystemTell::Loaded { view, .. } | SystemTell::Changed { view, .. } => view.state,
+            other => panic!("not a view: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn demo_system_answers_and_sends_nothing() {
+        use clusia_core::system::{StopWhy, SystemState};
+        let pr = fixture::demo_pr();
+        let told = demo_agent_tells(vec![Ask::GetSystem(pr.clone())]);
+        assert_eq!(told.len(), 1, "no toast with a read");
+        assert!(matches!(
+            &system_tells(&told)[0],
+            SystemTell::Loaded { kind: SystemAskKind::Load, view, .. }
+                if view.state == SystemState::NotStarted
+        ));
+        let told = demo_tells(vec![Ask::GetSystem(pr.clone())]);
+        assert_eq!(
+            told,
+            [Tell::System(SystemTell::Refused {
+                pr: pr.clone(),
+                kind: SystemAskKind::Load,
+                target: None,
+                message: DEMO_NOT_SENT.into(),
+            })]
+        );
+        let start = Ask::StartSystem {
+            pr: pr.clone(),
+            recipe_hash: "h".into(),
+        };
+        let told = system_tells(&demo_agent_tells(vec![
+            start.clone(),
+            Ask::GetSystem(pr.clone()),
+        ]));
+        assert_eq!(loaded_state(&told[0]), SystemState::Running);
+        assert_eq!(loaded_state(&told[1]), SystemState::Running);
+        let told = system_tells(&demo_agent_tells(vec![
+            start.clone(),
+            Ask::StopSystem(pr.clone()),
+        ]));
+        assert_eq!(
+            loaded_state(&told[1]),
+            SystemState::Stopped {
+                why: StopWhy::Reviewer
+            }
+        );
+        let told = system_tells(&demo_agent_tells(vec![Ask::SetSystemNetwork {
+            pr: pr.clone(),
+            allowed: true,
+            recipe_hash: "h".into(),
+        }]));
+        assert!(matches!(&told[0], SystemTell::Loaded { view, .. } if view.network));
+        let told = system_tells(&demo_agent_tells(vec![
+            start,
+            Ask::SendEndpoint {
+                pr: pr.clone(),
+                endpoint: "POST /oauth/token".into(),
+            },
+        ]));
+        let SystemTell::Sent { result, .. } = &told[1] else {
+            panic!("{told:?}")
+        };
+        assert_eq!(result.status, Some(200));
+        assert!(matches!(&told[2], SystemTell::Changed { view, .. }
+            if view.endpoints.list[0].last.as_ref() == Some(&**result)));
+        for ask in [Ask::WriteEndpoints(pr.clone()), Ask::FixSystem(pr.clone())] {
+            let told = demo_agent_tells(vec![ask]);
+            assert!(matches!(
+                system_tells(&told)[..],
+                [SystemTell::Acked { .. }]
+            ));
+        }
+        let told = system_tells(&demo_agent_tells(vec![Ask::GetSystemLogs {
+            pr,
+            process: "start".into(),
+            lines: 2000,
+        }]));
+        assert!(matches!(&told[0], SystemTell::Tail { tail, .. } if tail.lines.len() == 6));
+    }
+
+    #[test]
+    fn no_tell_sends_a_system_write() {
+        use crate::fixture::{DemoSystem, DemoTests, demo_system, demo_tests};
+        let now = crate::testing::NOW;
+        let mut app = crate::testing::demo_review_app();
+        let pr = fixture::demo_pr();
+        crate::testing::open_system(
+            &mut app,
+            &pr,
+            demo_tests(now, DemoTests::System),
+            demo_system(now, DemoSystem::Running),
+        );
+        let system = |tell| Tell::System(tell);
+        let tells = [
+            system(SystemTell::Changed {
+                pr: pr.clone(),
+                view: Box::new(demo_system(now, DemoSystem::Running)),
+            }),
+            system(SystemTell::Changed {
+                pr: pr.clone(),
+                view: Box::new(demo_system(now, DemoSystem::Unhealthy)),
+            }),
+            system(SystemTell::Loaded {
+                pr: pr.clone(),
+                kind: SystemAskKind::Start,
+                view: Box::new(demo_system(now, DemoSystem::Running)),
+            }),
+            system(SystemTell::Tail {
+                pr: pr.clone(),
+                tail: Box::new(fixture::demo_system_logs("start")),
+            }),
+            system(SystemTell::Sent {
+                pr: pr.clone(),
+                result: Box::new(fixture::demo_send_result("POST /oauth/token", now)),
+            }),
+            system(SystemTell::Acked {
+                pr: pr.clone(),
+                kind: SystemAskKind::Fix,
+            }),
+            system(SystemTell::Refused {
+                pr: pr.clone(),
+                kind: SystemAskKind::Start,
+                target: None,
+                message: "no".into(),
+            }),
+            Tell::Lost("gone".into()),
+            Tell::Snapshot(Box::new(app.world().resource::<Model>().snapshot.clone())),
+        ];
+        for tell in tells {
+            crate::testing::tell(&mut app, tell);
+            crate::testing::settle(&mut app);
+        }
+        let asks = crate::testing::recorded(&mut app);
+        assert!(
+            asks.iter().any(|a| matches!(a, Ask::GetSystem(_))),
+            "the reconnect reads the view again"
+        );
+        for ask in &asks {
+            assert!(
+                !matches!(
+                    ask,
+                    Ask::StartSystem { .. }
+                        | Ask::StopSystem(_)
+                        | Ask::RestartSystem { .. }
+                        | Ask::SetSystemNetwork { .. }
+                        | Ask::SendEndpoint { .. }
+                        | Ask::WriteEndpoints(_)
+                        | Ask::FixSystem(_)
+                        | Ask::PrepareTests { .. }
+                ),
+                "{ask:?}"
+            );
+        }
     }
 }

@@ -55,8 +55,10 @@ pub enum Swatch {
     TextSelect,
     /// The knob of a switch.
     Knob,
-    /// Heatmap level 0–4 (higher values clamp to 4).
+    /// Heatmap level 0–4 (higher values clamp to 4): a day with a review published with Clúsia.
     Heat(u8),
+    /// Heatmap level 0–4 of a day whose reviews were all done elsewhere: a lighter, softer green.
+    HeatElsewhere(u8),
     /// Theme previews: fixed light (`false`) or dark (`true`) colors, whatever the current theme.
     PreviewBg(bool),
     PreviewInk(bool),
@@ -128,6 +130,8 @@ pub struct Tokens {
     pub text_select: Color,
     pub knob: Color,
     pub heat: [Color; 5],
+    /// Levels 1–4 of [`Swatch::HeatElsewhere`]; level 0 is `heat[0]`.
+    pub heat_elsewhere: [Color; 4],
     pub canvas_dot: Color,
     pub edge: Color,
     pub edge_soft: Color,
@@ -208,6 +212,8 @@ impl Tokens {
                 }
             }
             Swatch::Heat(level) => self.heat[usize::from(level.min(4))],
+            Swatch::HeatElsewhere(0) => self.heat[0],
+            Swatch::HeatElsewhere(level) => self.heat_elsewhere[usize::from(level.min(4)) - 1],
             Swatch::CanvasDot => self.canvas_dot,
             Swatch::Edge => self.edge,
             Swatch::EdgeSoft => self.edge_soft,
@@ -285,6 +291,12 @@ pub const LIGHT: Tokens = Tokens {
         Color::srgb_u8(0x8F, 0xCB, 0x98),
         Color::srgb_u8(0x55, 0xB0, 0x63),
         Color::srgb_u8(0x2F, 0x9E, 0x44),
+    ],
+    heat_elsewhere: [
+        Color::srgb_u8(0xDD, 0xE5, 0xDE),
+        Color::srgb_u8(0xC9, 0xD5, 0xCB),
+        Color::srgb_u8(0xB4, 0xC5, 0xB7),
+        Color::srgb_u8(0x9F, 0xB5, 0xA3),
     ],
     canvas_dot: Color::srgb_u8(0xDD, 0xE2, 0xDD),
     edge: Color::srgb_u8(0xA4, 0xAC, 0xA6),
@@ -371,6 +383,12 @@ pub const DARK: Tokens = Tokens {
         Color::srgb_u8(0x2A, 0x7A, 0x3A),
         Color::srgb_u8(0x3A, 0xA3, 0x4E),
         Color::srgb_u8(0x4C, 0xC3, 0x5F),
+    ],
+    heat_elsewhere: [
+        Color::srgb_u8(0x29, 0x35, 0x2B),
+        Color::srgb_u8(0x33, 0x47, 0x37),
+        Color::srgb_u8(0x3E, 0x59, 0x43),
+        Color::srgb_u8(0x4A, 0x6C, 0x50),
     ],
     canvas_dot: Color::srgb_u8(0x2A, 0x30, 0x2C),
     edge: Color::srgb_u8(0x59, 0x62, 0x5B),
@@ -569,6 +587,23 @@ mod tests {
             LIGHT.heat[4],
             "levels above 4 clamp"
         );
+    }
+
+    #[test]
+    fn days_reviewed_elsewhere_are_a_softer_green_than_clusias() {
+        for t in [&LIGHT, &DARK] {
+            assert_eq!(t.get(Swatch::HeatElsewhere(0)), t.heat[0]);
+            assert_eq!(t.get(Swatch::HeatElsewhere(9)), t.heat_elsewhere[3]);
+            for level in 1..=4 {
+                let (clusia, elsewhere) = (
+                    t.get(Swatch::Heat(level)).to_srgba(),
+                    t.get(Swatch::HeatElsewhere(level)).to_srgba(),
+                );
+                // Less green over red: the tone reads apart from Clúsia's at every level.
+                let chroma = |c: Srgba| c.green - c.red;
+                assert!(chroma(elsewhere) < chroma(clusia), "level {level}");
+            }
+        }
     }
 
     #[test]

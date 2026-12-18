@@ -455,6 +455,17 @@ pub(crate) fn heatmap_grid(days: &[DayCount]) -> String {
         .join("\n")
 }
 
+/// The user's reviews on GitHub and Clúsia's share of them.
+fn history_line(h: &clusia_core::HistoryStats) -> String {
+    let share = (h.total_via_clusia * 100)
+        .checked_div(h.total)
+        .map_or_else(String::new, |pct| format!(" ({pct}%)"));
+    format!(
+        "\nAll reviews on GitHub: {} this week, {} via Clúsia · {} in 6 months, {} via Clúsia{share}",
+        h.this_week, h.this_week_via_clusia, h.total, h.total_via_clusia
+    )
+}
+
 pub(crate) async fn activity(
     paths: &clusia_core::Paths,
     home: Option<&Path>,
@@ -469,12 +480,15 @@ pub(crate) async fn activity(
                 .avg_review_secs
                 .map(uptime)
                 .unwrap_or_else(|| "—".to_string());
-            let human = format!(
+            let mut human = format!(
                 "{}\nReviews published: {} this week · {} total · average time to review: {avg}",
                 heatmap_grid(&s.heatmap),
                 s.published_this_week,
                 s.published_total
             );
+            if let Some(h) = &s.history {
+                human.push_str(&history_line(h));
+            }
             Ok(Output {
                 human,
                 json: serde_json::to_value(&s).unwrap_or_default(),
@@ -487,6 +501,23 @@ pub(crate) async fn activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_history_line_gives_clusias_share() {
+        let h = clusia_core::HistoryStats {
+            this_week: 3,
+            this_week_via_clusia: 2,
+            total: 40,
+            total_via_clusia: 10,
+            fetched_unix: 0,
+        };
+        assert_eq!(
+            history_line(&h),
+            "\nAll reviews on GitHub: 3 this week, 2 via Clúsia · 40 in 6 months, 10 via Clúsia (25%)"
+        );
+        let none = clusia_core::HistoryStats::default();
+        assert!(history_line(&none).ends_with("0 in 6 months, 0 via Clúsia"));
+    }
 
     #[test]
     fn a_step_message_cannot_repaint_the_terminal() {
@@ -546,6 +577,7 @@ mod tests {
             .map(|i| clusia_core::DayCount {
                 date: format!("d{i}"),
                 count: (i % 6) as u32,
+                ..Default::default()
             })
             .collect();
         let grid = heatmap_grid(&days);

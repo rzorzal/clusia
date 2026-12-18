@@ -221,7 +221,11 @@ fn thread_input(c: &ReviewComment) -> Value {
 
 impl GitHub {
     /// POSTs one GraphQL operation and returns its `data`. HTTP 200 with `errors` is a failure.
-    async fn graphql(&self, query: &str, variables: Value) -> Result<Value, ProviderError> {
+    pub(crate) async fn graphql(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value, ProviderError> {
         let response = self
             .http
             .post(&self.graphql)

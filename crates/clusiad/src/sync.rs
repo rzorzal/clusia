@@ -283,6 +283,9 @@ pub(crate) async fn run_loop(shared: Arc<Shared>) {
         let status = sync_once(&shared).await;
         crate::news::check_saved_reviews(&shared).await;
         crate::notifications::after_sync(&shared).await;
+        if status.state == SyncState::Online {
+            crate::review_history::refresh(&shared).await;
+        }
         let wait = status
             .next_sync_unix
             .map_or(IDLE_RETRY_SECS, |at| (at - now_unix()).max(1) as u64);

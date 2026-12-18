@@ -11,6 +11,8 @@ pub mod functions;
 pub(crate) mod github_checks;
 pub(crate) mod list;
 pub(crate) mod plan;
+pub(crate) mod plan_system;
+pub mod system;
 pub(crate) mod top;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -103,13 +105,39 @@ pub struct LiveRun {
 }
 
 /// The setup plan modal as the reviewer sees it: the plan it drew and what is checked.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanModal {
     pub recipe_hash: String,
     pub shown: Vec<String>,
     pub checked: BTreeSet<String>,
     pub changed_note: bool,
     pub sending: bool,
+    pub mode: PlanMode,
+    /// Whether the SYSTEM section is checked, in the Tests mode that names it with the rest.
+    pub system_checked: bool,
+}
+
+impl Default for PlanModal {
+    fn default() -> Self {
+        Self {
+            recipe_hash: String::new(),
+            shown: Vec::new(),
+            checked: BTreeSet::new(),
+            changed_note: false,
+            sending: false,
+            mode: PlanMode::default(),
+            system_checked: true,
+        }
+    }
+}
+
+/// What the setup plan modal was opened for: the tests' setup, or starting the system from the
+/// System sub-tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanMode {
+    #[default]
+    Tests,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +146,7 @@ pub enum SubTab {
     Auto,
     Functions,
     Cockpit,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,6 +217,22 @@ fn approvable_ids(plan: &SetupPlan) -> BTreeSet<String> {
         .filter(|s| matches!(s.state, StepState::Missing | StepState::Failed { .. }))
         .map(|s| s.id.clone())
         .collect()
+}
+
+/// The steps the setup plan starts checked: the plan's that would run, then the system's while
+/// the system is not blocked.
+fn checkable_ids(plan: &SetupPlan) -> BTreeSet<String> {
+    let mut ids = approvable_ids(plan);
+    if let Some(system) = plan.system.as_ref().filter(|s| s.blocked.is_none()) {
+        ids.extend(
+            system
+                .steps
+                .iter()
+                .filter(|s| matches!(s.state, StepState::Missing | StepState::Failed { .. }))
+                .map(|s| s.id.clone()),
+        );
+    }
+    ids
 }
 
 /// The most lines of a failed step's output the setup plan keeps.
@@ -337,11 +382,21 @@ impl TestsModel {
             self.plan = Some(PlanModal {
                 recipe_hash: plan.recipe_hash.clone(),
                 shown: plan.steps.iter().map(|s| s.id.clone()).collect(),
-                checked: approvable_ids(plan),
+                checked: checkable_ids(plan),
                 ..PlanModal::default()
             });
         }
         self.touch();
+    }
+
+    /// Opens the setup plan modal to start the system: what it approves includes the system.
+    /// The tab's modal is set where the click is handled.
+    pub fn open_system_plan(&mut self) {
+        self.plan = None;
+        self.open_plan();
+        if let Some(modal) = self.plan.as_mut() {
+            modal.mode = PlanMode::System;
+        }
     }
 
     /// Records that a tests ask went out, so its button stays off until the answer comes.
@@ -419,6 +474,14 @@ impl TestsModel {
             }
             TestsTell::Refused { ask, message, .. } => {
                 self.pending = None;
+                // The plan opened to start the system has its answer: it stays open only to
+                // show a plan that changed under it.
+                if *ask == TestsAskKind::Prepare
+                    && message != RECIPE_CHANGED
+                    && self.system_plan_sending()
+                {
+                    self.plan = None;
+                }
                 if *ask == TestsAskKind::Prepare {
                     // A setup this window did not start is not one it lists after.
                     self.prepared_here = false;
@@ -440,7 +503,17 @@ impl TestsModel {
         self.touch();
     }
 
+    fn system_plan_sending(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|p| p.mode == PlanMode::System && p.sending)
+    }
+
     fn loaded(&mut self, view: &TestsView) {
+        // The plan opened to start the system closes once its approval is answered.
+        if self.system_plan_sending() {
+            self.plan = None;
+        }
         self.failed_logs.retain(|id, _| {
             view.plan.as_ref().is_some_and(|p| {
                 p.steps
@@ -467,7 +540,7 @@ impl TestsModel {
         }
         if let (Some(modal), Some(plan)) = (self.plan.as_mut(), view.plan.as_ref()) {
             let changed = modal.recipe_hash != plan.recipe_hash;
-            let fits = approvable_ids(plan);
+            let fits = checkable_ids(plan);
             modal.recipe_hash = plan.recipe_hash.clone();
             modal.shown = plan.steps.iter().map(|s| s.id.clone()).collect();
             modal.checked = modal.checked.intersection(&fits).cloned().collect();
@@ -778,6 +851,12 @@ impl Plugin for TestsPlugin {
                     detail::follow_log.run_if(any_with_component::<detail::LogEnd>),
                     github_checks::fill_checks.run_if(tests_views_changed),
                     plan::open_plans.run_if(plan::plan_work),
+                    plan_system::send_started_system.run_if(
+                        resource_changed::<system::SystemModels>
+                            .or_eager(resource_changed::<TestsModels>)
+                            .or_eager(resource_changed::<ReviewTabs>)
+                            .or_eager(resource_changed::<Model>),
+                    ),
                     plan::fill_plan.run_if(tests_views_changed),
                     plan::cancel_plan.run_if(plan::modal_up),
                     functions::cases::commit_fields.run_if(on_message::<FieldCommitted>),
@@ -798,6 +877,7 @@ impl Plugin for TestsPlugin {
                     .after(functions::cases::fill_cases),
             );
         cockpit::register(app);
+        system::register(app);
     }
 }
 
@@ -902,6 +982,7 @@ mod tests {
             hint: None,
             state,
             approved: false,
+            tail: None,
         }
     }
 

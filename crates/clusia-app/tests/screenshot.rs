@@ -103,6 +103,10 @@ fn demo_screenshots() {
         "cockpit-bench",
         "cockpit-approve",
         "cockpit-main",
+        "system-idle",
+        "system-running",
+        "system-unhealthy",
+        "system-setup",
     ] {
         shots.push((format!("{scene}-light"), vec!["--demo", "--scene", scene]));
         shots.push((
@@ -170,6 +174,10 @@ fn demo_screenshots() {
         if name.starts_with("cockpit-") && !name.starts_with("cockpit-entry") {
             let share = non_background_share(&out, (0.03, 0.14, 0.97, 0.90));
             assert!(share > 0.02, "{name}: the cockpit is empty ({share})");
+        }
+        if name.starts_with("system-") {
+            let share = non_background_share(&out, (0.03, 0.14, 0.97, 0.90));
+            assert!(share > 0.02, "{name}: the system tab is empty ({share})");
         }
         if let Ok(keep) = std::env::var("CLUSIA_SCREENSHOTS") {
             std::fs::copy(&out, Path::new(&keep).join(format!("{name}.png"))).unwrap();

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, observe};
+use clusia_core::config::SYSTEMS_MAX_RANGE;
 use clusia_core::printable::printable;
 use clusia_core::tests::{DiskKind, RunnerChoice};
 
@@ -30,6 +31,7 @@ const KEY_CPUS: &str = "tests.cpus";
 const KEY_MEMORY: &str = "tests.memory_mb";
 const KEY_TIMEOUT: &str = "tests.run_timeout_secs";
 const KEY_PARALLEL: &str = "tests.parallel_runs";
+const KEY_SYSTEMS: &str = "tests.systems_max";
 
 const CLEAN_UP_TITLE: &str = "Clean up test environments?";
 const CLEAN_UP_BODY: &str = "Removes the test images, cache volumes and caches Clúsia made for every repository, and test containers left behind. Base images and worktree outputs stay; worktree outputs go when their review is published or discarded.";
@@ -49,6 +51,8 @@ pub struct TestsPageView {
     pub minutes_error: Option<String>,
     pub parallel: String,
     pub parallel_error: Option<String>,
+    pub systems: String,
+    pub systems_error: Option<String>,
     pub disk: DiskLine,
     pub cleaning: bool,
 }
@@ -156,6 +160,8 @@ pub fn view(
         minutes_error: error(KEY_TIMEOUT),
         parallel: tests.parallel_runs.to_string(),
         parallel_error: error(KEY_PARALLEL),
+        systems: tests.systems_max.to_string(),
+        systems_error: error(KEY_SYSTEMS),
         disk: disk_line(machine),
         cleaning: machine.cleaning,
     }
@@ -397,6 +403,30 @@ fn limits_card(c: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &TestsPageView)
         "",
         &v.parallel_error,
     );
+    field_row(
+        c,
+        fonts,
+        "Systems at once",
+        KEY_SYSTEMS,
+        &v.systems,
+        140.0,
+        "",
+        &v.systems_error,
+    );
+    c.spawn(Node {
+        margin: UiRect::left(px(206)),
+        ..default()
+    })
+    .with_child(wrapped_text(fonts, systems_hint(), Type::META));
+}
+
+/// What the "Systems at once" field limits, with the bounds the daemon accepts.
+fn systems_hint() -> String {
+    format!(
+        "How many pull request systems can run at the same time ({}–{})",
+        SYSTEMS_MAX_RANGE.start(),
+        SYSTEMS_MAX_RANGE.end()
+    )
 }
 
 fn disk_card(c: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &TestsPageView) {
@@ -772,6 +802,35 @@ mod tests {
     }
 
     #[test]
+    fn the_page_reads_systems_at_once() {
+        let v = page(&machine());
+        assert_eq!((v.systems.as_str(), v.systems_error), ("2", None));
+    }
+
+    #[test]
+    fn a_refused_systems_value_shows_under_its_field() {
+        let mut app = tests_app();
+        answered(&mut app);
+        app.world_mut()
+            .resource_mut::<Model>()
+            .rejected
+            .insert("tests.systems_max".into(), "must be between 1 and 4".into());
+        testing::settle(&mut app);
+        assert!(testing::shows(&mut app, "must be between 1 and 4"));
+        assert!(testing::shows(
+            &mut app,
+            "How many pull request systems can run at the same time (1–4)"
+        ));
+        let errors: Vec<&'static str> = app
+            .world_mut()
+            .query::<&FieldError>()
+            .iter(app.world())
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(errors, ["tests.systems_max"]);
+    }
+
+    #[test]
     fn refusals_show_under_their_own_field() {
         let rejected: HashMap<String, String> = [
             ("tests.runner", "no"),
@@ -1010,6 +1069,8 @@ mod tests {
             "Stop a run after",
             "min",
             "Runs at the same time",
+            "Systems at once",
+            "How many pull request systems can run at the same time (1–4)",
             "Disk used by test environments",
             "3 images 4.1 GB · caches 2.3 GB · worktree outputs 800 MB",
             "7.2 GB",
@@ -1066,6 +1127,7 @@ mod tests {
             ("tests.cpus", "3"),
             ("tests.memory_mb", "8192"),
             ("tests.parallel_runs", "2"),
+            ("tests.systems_max", "3"),
         ] {
             let field = testing::find::<ConfigField>(&mut app, |f| f.0 == key);
             commit(&mut app, field, &format!(" {value} "));

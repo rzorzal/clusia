@@ -709,6 +709,50 @@ async fn publish_and_discard_take_the_stack_down() {
 }
 
 #[tokio::test]
+async fn a_stack_that_came_up_after_a_forget_goes_down() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        Vec::new(),
+        &[7, 8],
+        |x, _| {
+            x.on("docker", &["compose", "-p"], FakeReply::ok(""));
+        },
+    );
+    let project = |n: u64| format!("clusia-acme-widgets-1a2b3c-{n}");
+    let down = |n: u64| {
+        lab.calls_with(&[
+            "compose",
+            "-p",
+            &project(n),
+            "down",
+            "-v",
+            "--remove-orphans",
+        ])
+        .len()
+    };
+    assert!(matches!(
+        reviews::discard(&lab.shared, "test", &pr(7)).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    env::note_stack(&lab.shared, &pr(7), project(7)).await;
+    for _ in 0..200 {
+        if down(7) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(down(7), 1);
+    assert!(!lab.shared.paths.tests_file(&pr(7)).exists());
+    // A live review keeps it, named in its record.
+    env::note_stack(&lab.shared, &pr(8), project(8)).await;
+    assert_eq!(
+        load_tests(&lab.shared.paths, &pr(8)).unwrap().stack,
+        Some(project(8))
+    );
+    assert_eq!(down(8), 0);
+}
+
+#[tokio::test]
 async fn closing_a_saved_review_takes_its_stack_down_and_keeps_its_runs() {
     let lab = lab(
         Machine::Colima { running: true },
@@ -1220,6 +1264,68 @@ async fn near_runs_the_named_tests_and_an_empty_set_is_an_error() {
             .iter()
             .any(|c| c.ends_with("-c cargo test --workspace -- --exact 'store::it'\\''s'"))
     );
+}
+
+#[tokio::test]
+async fn a_failed_step_keeps_its_output_in_the_plan_until_it_runs_again() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        vec![answer(recipe())],
+        &[7],
+        |x, _| {
+            built(x);
+            x.on_sequence(
+                "docker",
+                &["run"],
+                vec![
+                    // The mount check, then the work step.
+                    FakeReply::ok(""),
+                    FakeReply::chunks(
+                        vec![
+                            (Stream::Out, "Updating crates.io index\n".to_string()),
+                            (Stream::Err, "error: no network\n".to_string()),
+                        ],
+                        101,
+                    ),
+                    FakeReply::ok(""),
+                ],
+            );
+        },
+    );
+    generated(&lab, 7).await;
+    assert!(matches!(
+        approve(&lab, 7, Approve::All).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    settled(&lab, 7).await;
+    // A view read later, as a window opened after the setup reads it, has the output.
+    let Outcome::Ok(Reply::Tests(view)) = get(&lab.shared, &pr(7)).await else {
+        panic!("no view")
+    };
+    let step = view
+        .plan
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|s| s.id == "work:0")
+        .unwrap();
+    assert!(matches!(step.state, StepState::Failed { .. }), "{step:#?}");
+    let tail = step.tail.expect("the output is kept");
+    assert!(tail.contains("error: no network"), "{tail}");
+    // The step runs again and passes: the output goes with the failure.
+    assert!(matches!(
+        approve(&lab, 7, Approve::All).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    let view = settled(&lab, 7).await;
+    let step = view
+        .plan
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|s| s.id == "work:0")
+        .unwrap();
+    assert_eq!((step.state, step.tail), (StepState::Done, None));
 }
 
 #[tokio::test]
@@ -2124,6 +2230,75 @@ async fn the_engine_check_names_the_engine_and_the_cores() {
     assert!(engine.running);
     assert_eq!(info.note, None);
     assert!(info.cores >= 1);
+}
+
+/// A Colima VM of 4 CPUs and 2 GiB.
+fn small_vm(exec: &FakeExec) {
+    exec.on(
+        "docker",
+        &["info", "--format", "{{.NCPU}} {{.MemTotal}}"],
+        FakeReply::ok("4 2147483648\n"),
+    );
+}
+
+#[tokio::test]
+async fn the_engine_check_says_when_the_config_asks_for_more_than_the_engine_has() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        Vec::new(),
+        &[],
+        |x, _| small_vm(x),
+    );
+    let Outcome::Ok(Reply::TestEngine(info)) = check_engine(&lab.shared, None).await else {
+        panic!("an answer");
+    };
+    assert!(
+        info.note.as_deref().is_some_and(
+            |n| n == "Colima has 4 CPUs and 2.0 GiB of memory, so test runs take at most that."
+        ),
+        "{:?}",
+        info.note
+    );
+
+    let mut config = lab.shared.config.write().await;
+    (config.tests.cpus, config.tests.memory_mb) = (2, 1024);
+    drop(config);
+    let Outcome::Ok(Reply::TestEngine(info)) = check_engine(&lab.shared, None).await else {
+        panic!("an answer");
+    };
+    assert_eq!(info.note, None, "within the engine's, nothing to say");
+}
+
+#[tokio::test]
+async fn a_work_step_asks_for_no_more_than_the_engine_has() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        vec![answer(recipe())],
+        &[7],
+        |x, _| {
+            small_vm(x);
+            built(x);
+            x.on("docker", &["run"], FakeReply::ok(""));
+        },
+    );
+    // More CPUs than any VM, as a pinned count may be; the default 4096 MiB is above 2 GiB.
+    lab.shared.config.write().await.tests.cpus = 64;
+    generated(&lab, 7).await;
+    ready_after(&lab, 7).await;
+    let step = lab
+        .calls_with(&["run"])
+        .into_iter()
+        .map(|c| args_of(&c))
+        .find(|args| args.last().is_some_and(|a| a == "cargo fetch"))
+        .expect("the work step ran");
+    let value = |flag: &str| {
+        let at = step.iter().position(|a| a == flag).expect(flag);
+        step[at + 1].clone()
+    };
+    assert_eq!(
+        (value("--cpus"), value("--memory")),
+        ("4".into(), "2048m".into())
+    );
 }
 
 #[tokio::test]

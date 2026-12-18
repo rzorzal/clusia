@@ -33,6 +33,7 @@ mod relocate;
 mod retention;
 mod revalidate;
 mod review_cache;
+mod review_history;
 mod reviews;
 mod server;
 mod sessions;

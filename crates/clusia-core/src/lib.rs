@@ -36,7 +36,10 @@ pub mod testkit;
 pub mod tests;
 pub mod time;
 
-pub use activity::{Activity, ActivityKind, ActivitySummary, DayCount};
+pub use activity::{
+    Activity, ActivityKind, ActivitySummary, DayCount, HistoryStats, ReviewHistory,
+    SubmittedReview, review_number,
+};
 pub use agent::{AgentState, review_md};
 pub use checks::{
     AreaStatus, AuditArea, CheckKind, CheckResult, Finding, Pass, PromptContext, Severity,

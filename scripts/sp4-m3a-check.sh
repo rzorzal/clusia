@@ -71,7 +71,13 @@ fail() { failed=$((failed + 1)); printf '  FAIL  %s\n' "$1"; }
 check() {
   local what="$1"
   shift
-  if "$@" >/dev/null 2>"$ERR"; then pass "$what"; else fail "$what"; sed 's/^/        /' "$ERR"; fi
+  if "$@" >/dev/null 2>"$ERR"; then
+    pass "$what"
+  else
+    fail "$what"
+    sed 's/^/        /' "$ERR"
+    return 1
+  fi
 }
 
 yes_or_no() {
@@ -273,8 +279,8 @@ clusia system start "$PR"
 
 say "${STEPS[10]}"
 go_on "run clusia system stop $PR"
-clusia system stop "$PR"
-STARTED=0
+# A stop that failed leaves STARTED set, so the exit tries again.
+clusia system stop "$PR" && STARTED=0
 check "no system container or network is left" no_system_object
 
 say "${STEPS[11]}"
@@ -282,8 +288,7 @@ go_on "run clusia system start $PR again"
 STARTED=1
 clusia system start "$PR"
 if yes_or_no "Discard the review of $PR on this Mac now"; then
-  check "the review is discarded" clusia review discard "$PR"
-  STARTED=0
+  check "the review is discarded" clusia review discard "$PR" && STARTED=0
   sleep 2
   check "no system container or network is left" no_system_object
 else

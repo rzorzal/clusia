@@ -137,6 +137,14 @@ pub enum Scene {
     CockpitApprove,
     /// The QA cockpit with the Prepare main modal open.
     CockpitMain,
+    /// The Tests tab's System sub-tab before the system started: the recipe and the endpoints.
+    SystemIdle,
+    /// The Tests tab's System sub-tab with the system running, a Send's result and the logs.
+    SystemRunning,
+    /// The Tests tab's System sub-tab with the system unhealthy and what ran.
+    SystemUnhealthy,
+    /// The Tests tab's System sub-tab with the setup plan open to start the system.
+    SystemSetup,
     /// Config › Tests (Tests-config.png).
     ConfigTests,
 }
@@ -198,6 +206,10 @@ impl Scene {
                 | Scene::CockpitBench
                 | Scene::CockpitApprove
                 | Scene::CockpitMain
+                | Scene::SystemIdle
+                | Scene::SystemRunning
+                | Scene::SystemUnhealthy
+                | Scene::SystemSetup
         )
     }
 
@@ -494,6 +506,10 @@ mod tests {
             ("cockpit-bench", Scene::CockpitBench, true),
             ("cockpit-approve", Scene::CockpitApprove, true),
             ("cockpit-main", Scene::CockpitMain, true),
+            ("system-idle", Scene::SystemIdle, true),
+            ("system-running", Scene::SystemRunning, true),
+            ("system-unhealthy", Scene::SystemUnhealthy, true),
+            ("system-setup", Scene::SystemSetup, true),
             ("config-tests", Scene::ConfigTests, false),
         ] {
             assert_eq!(

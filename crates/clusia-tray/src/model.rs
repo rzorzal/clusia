@@ -345,7 +345,14 @@ impl TrayModel {
             week_label: s
                 .activity
                 .as_ref()
-                .map(|a| week_label(a.published_this_week))
+                // The heatmap counts every review once GitHub's history is in; so does the label.
+                .map(|a| {
+                    week_label(
+                        a.history
+                            .as_ref()
+                            .map_or(a.published_this_week, |h| h.this_week),
+                    )
+                })
                 .unwrap_or_default(),
             syncing: self.refreshing,
             paused: self.is_paused(),
@@ -842,15 +849,18 @@ mod tests {
                     DayCount {
                         date: "2026-10-01".into(),
                         count: 0,
+                        ..Default::default()
                     },
                     DayCount {
                         date: "2026-10-02".into(),
                         count: 4,
+                        ..Default::default()
                     },
                 ],
                 published_this_week: 1,
                 published_total: 5,
                 avg_review_secs: None,
+                history: None,
             }),
             ..snap(vec![])
         });

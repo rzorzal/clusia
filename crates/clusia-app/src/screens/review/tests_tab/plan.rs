@@ -12,12 +12,16 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, ScrollArea, observe};
 use clusia_core::PrRef;
 use clusia_core::printable::{printable, printable_lines};
+use clusia_core::system::{system_plan_note, system_plan_title};
 use clusia_core::tests::{
-    Approve, PlanStep, STEP_ENGINE, STEP_STACK, STEP_TESTS, SetupPlan, StepPlace, StepState,
+    Approve, PlanStep, STEP_ENGINE, STEP_STACK, STEP_SYSTEM, STEP_TESTS, SetupPlan, StepPlace,
+    StepState,
 };
 
 use super::body::{EditRecipe, on_edit_recipe};
-use super::{TabState, TestsAskKind, TestsModel, TestsModels};
+use super::plan_system::{SystemSection, draw_section, system_approval, system_section};
+use super::system::SystemModels;
+use super::{PlanMode, TabState, TestsAskKind, TestsModel, TestsModels};
 use crate::agent_name;
 use crate::bridge::{Ask, Asks, Model, Toasts};
 use crate::fonts::UiFonts;
@@ -43,6 +47,18 @@ pub struct ApproveSelected(pub PrRef);
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct ApproveAll(pub PrRef);
+
+/// The box on the SYSTEM caption that names the system with the rest of the plan.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct SystemCheckBox(pub PrRef);
+
+/// **Approve** of the plan opened to start the system.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct ApproveSystem(pub PrRef);
+
+/// **Approve and start** of the plan opened to start the system.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct ApproveAndStart(pub PrRef);
 
 /// The Copy log button of a failed step: the text it copies is the text the row drew.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -101,11 +117,24 @@ pub(super) struct PlanView {
     pub changed_note: bool,
     pub sending: bool,
     pub can_edit: bool,
+    pub mode: PlanMode,
+    pub system: Option<SystemSection>,
+    pub system_checked: bool,
 }
 
 impl PlanView {
-    fn approvable(&self) -> impl Iterator<Item = &StepRow> {
+    pub(super) fn approvable(&self) -> impl Iterator<Item = &StepRow> {
         self.steps.iter().filter(|s| s.kind == RowKind::Approvable)
+    }
+
+    /// The approvable system steps; none without a section or while it is blocked.
+    fn system_approvable(&self) -> impl Iterator<Item = &StepRow> {
+        self.system.iter().flat_map(SystemSection::approvable)
+    }
+
+    /// The section is drawn and the system may be named.
+    fn system_open(&self) -> bool {
+        self.system.as_ref().is_some_and(SystemSection::open)
     }
 
     /// An approvable step failed before, so approving again is a retry.
@@ -122,9 +151,25 @@ impl PlanView {
     }
 
     fn offers_selected(&self) -> bool {
+        let system = self.system.as_ref().is_some_and(|s| {
+            s.open() && self.system_checked && !s.approved || s.approvable().any(|row| row.checked)
+        });
         !self.sending
             && self.blocked.is_none()
-            && (!self.commands_approved || self.approvable().any(|s| s.checked))
+            && (!self.commands_approved || self.approvable().any(|s| s.checked) || system)
+    }
+
+    /// Whether **Approve** and **Approve and start** can be clicked: something is left to
+    /// approve and nothing blocks it.
+    fn offers_system(&self) -> bool {
+        let Some(section) = self.system.as_ref() else {
+            return false;
+        };
+        let something = self.approvable().next().is_some()
+            || section.approvable().next().is_some()
+            || !self.commands_approved
+            || !section.approved;
+        !self.sending && self.blocked.is_none() && section.open() && something
     }
 
     fn offers_all(&self) -> bool {
@@ -188,14 +233,22 @@ pub(super) fn plan_view(
     let modal = model.plan.as_ref()?;
     let mut steps = step_rows(plan, |id| modal.checked.contains(id));
     for (row, step) in steps.iter_mut().zip(&plan.steps) {
-        if let (StepState::Failed { message }, Some((kept, log))) =
-            (&step.state, model.failed_logs.get(&row.id))
-            && kept == message
-        {
-            row.log = Some(log.clone());
-        }
+        let StepState::Failed { message } = &step.state else {
+            continue;
+        };
+        // The output told while the step ran, else the one the daemon kept with the failure.
+        row.log = match model.failed_logs.get(&row.id) {
+            Some((kept, log)) if kept == message => Some(log.clone()),
+            _ => step.tail.as_deref().map(super::failed_log),
+        };
     }
     let commands = command_rows(plan);
+    let system = system_section(plan).map(|mut section| {
+        for row in &mut section.steps {
+            row.checked = modal.checked.contains(&row.id);
+        }
+        section
+    });
     let recipe = view.recipe.as_ref();
     let variables = recipe.filter(|r| !r.env.is_empty()).map(|r| {
         r.env
@@ -228,6 +281,9 @@ pub(super) fn plan_view(
         changed_note: modal.changed_note,
         sending: modal.sending,
         can_edit,
+        mode: modal.mode,
+        system,
+        system_checked: modal.system_checked,
     })
 }
 
@@ -275,16 +331,34 @@ fn row_kind(step: &PlanStep) -> RowKind {
 }
 
 /// The steps an approval names: the approvable rows that were drawn (and, unless `all`, drawn
-/// checked), then the test commands. A step the modal never drew is not in the list, and
-/// there is no way to ask for `Approve::All`.
+/// checked), the plan's before the system's, then the test commands, then the system when its
+/// section was drawn open and (unless `all`) checked. A step the modal never drew is not in the
+/// list, and there is no way to ask for `Approve::All`.
 pub(super) fn approval(view: &PlanView, all: bool) -> Approve {
     let mut ids: Vec<String> = view
         .approvable()
+        .chain(view.system_approvable())
         .filter(|s| all || s.checked)
         .map(|s| s.id.clone())
         .collect();
     ids.push(STEP_TESTS.to_string());
+    if view.system_open() && (all || view.system_checked) {
+        ids.push(STEP_SYSTEM.to_string());
+    }
     Approve::Steps(ids)
+}
+
+/// Whether the tab shows its sub-tabs in `state`, where the System sub-tab opens its plan.
+fn has_sub_tabs(state: Option<&TabState>) -> bool {
+    state.is_some_and(|s| {
+        !matches!(
+            s,
+            TabState::Empty
+                | TabState::Generating { .. }
+                | TabState::Failed { .. }
+                | TabState::Refused { .. }
+        )
+    })
 }
 
 pub(super) fn plan_action(
@@ -294,9 +368,17 @@ pub(super) fn plan_action(
 ) -> Work {
     let state = model.and_then(TestsModel::state);
     let has_plan = model.is_some_and(|m| m.plan.is_some());
+    let system_plan = model
+        .and_then(|m| m.plan.as_ref())
+        .is_some_and(|p| p.mode == PlanMode::System);
     match modal {
         Some(Modal::TestSetup) => {
-            if has_plan && matches!(state, Some(TabState::NeedsSetup | TabState::Refused { .. })) {
+            let stays = if system_plan {
+                has_sub_tabs(state.as_ref())
+            } else {
+                matches!(state, Some(TabState::NeedsSetup | TabState::Refused { .. }))
+            };
+            if has_plan && stays {
                 Work::Nothing
             } else {
                 Work::Close
@@ -307,6 +389,15 @@ pub(super) fn plan_action(
             let Some(model) = model else {
                 return Work::Nothing;
             };
+            if system_plan {
+                return if !has_sub_tabs(state.as_ref()) {
+                    Work::Close
+                } else if active_on_tests {
+                    Work::Open
+                } else {
+                    Work::Nothing
+                };
+            }
             if state != Some(TabState::NeedsSetup) {
                 return if has_plan || model.plan_wanted {
                     Work::Close
@@ -410,6 +501,7 @@ pub(super) fn fill_plan(
     roots: Query<(Entity, &ModalFor, Option<&PlanBuilt>)>,
     focus: Res<InputFocus>,
     boxes: Query<&PlanStepBox>,
+    system_boxes: Query<(), With<SystemCheckBox>>,
 ) {
     let Screen::Review(pr) = &nav.screen else {
         return;
@@ -456,10 +548,14 @@ pub(super) fn fill_plan(
         Some((_, _, Some(built))) if built.view == view => {}
         Some((root, _, Some(built))) => {
             let (card, slots) = (built.card, built.slots);
-            let focused = focus
-                .get()
-                .and_then(|e| boxes.get(e).ok())
-                .map(|b| b.id.clone());
+            // The system's box is known by the system's id, which no step has.
+            let focused = focus.get().and_then(|e| {
+                boxes
+                    .get(e)
+                    .ok()
+                    .map(|b| b.id.clone())
+                    .or_else(|| system_boxes.get(e).is_ok().then(|| STEP_SYSTEM.to_string()))
+            });
             for slot in [slots.head, slots.body, slots.foot] {
                 commands.entity(slot).despawn_related::<Children>();
             }
@@ -485,7 +581,7 @@ pub(super) fn refocus(
 
 pub(super) type Spawner<'a> = ChildSpawnerCommands<'a>;
 
-pub(super) const SECTION: Type = Type {
+pub(in crate::screens::review::tests_tab) const SECTION: Type = Type {
     size: 11.0,
     weight: 600,
     ink: Swatch::Muted,
@@ -540,6 +636,19 @@ fn fill_slots(
     focused: Option<String>,
 ) {
     commands.entity(slots.head).with_children(|head| {
+        if view.mode == PlanMode::System {
+            head.spawn(text(
+                fonts,
+                system_plan_title(view.number),
+                Type::HEADING.size(17.0),
+            ));
+            head.spawn(wrapped_text(
+                fonts,
+                system_plan_note(&view.agent),
+                Type::MUTED,
+            ));
+            return;
+        }
         head.spawn(text(
             fonts,
             format!("Set up tests for #{}", view.number),
@@ -582,11 +691,66 @@ fn fill_slots(
                 }
             });
         }
-        draw_buttons(foot, fonts, pr, view);
+        if view.mode == PlanMode::System {
+            draw_system_buttons(foot, fonts, pr, view);
+        } else {
+            draw_buttons(foot, fonts, pr, view);
+        }
     });
 }
 
 fn draw_body(
+    body: &mut Spawner,
+    fonts: &UiFonts,
+    pr: &PrRef,
+    view: &PlanView,
+    focused: Option<&str>,
+) {
+    if view.mode == PlanMode::System {
+        return draw_system_body(body, fonts, pr, view, focused);
+    }
+    if let Some(reason) = &view.blocked {
+        body.spawn(wrapped_text(
+            fonts,
+            reason.clone(),
+            Type::BODY.ink(Swatch::Orange),
+        ));
+    } else {
+        let n = view.approvable().count() + view.system_approvable().count();
+        let steps = if n == 1 { "STEP" } else { "STEPS" };
+        body.spawn(text(fonts, format!("SETUP · {n} {steps}"), SECTION));
+        let system_rows = view
+            .system
+            .iter()
+            .filter(|s| s.open())
+            .flat_map(|s| &s.steps);
+        for row in view.steps.iter().chain(system_rows) {
+            draw_step(
+                body,
+                fonts,
+                pr,
+                row,
+                focused == Some(row.id.as_str()),
+                false,
+            );
+        }
+    }
+    draw_commands(body, fonts, view);
+    if let Some(section) = &view.system {
+        draw_section(
+            body,
+            fonts,
+            view,
+            section,
+            Some(pr),
+            focused == Some(STEP_SYSTEM),
+        );
+    }
+}
+
+/// The plan opened to start the system: only what is left to approve, the test commands while
+/// they are not approved, and the section without its box.
+fn draw_system_body(
     body: &mut Spawner,
     fonts: &UiFonts,
     pr: &PrRef,
@@ -600,27 +764,40 @@ fn draw_body(
             Type::BODY.ink(Swatch::Orange),
         ));
     } else {
-        let n = view.approvable().count();
-        let steps = if n == 1 { "STEP" } else { "STEPS" };
-        body.spawn(text(fonts, format!("SETUP · {n} {steps}"), SECTION));
-        for row in &view.steps {
-            draw_step(
-                body,
-                fonts,
-                pr,
-                row,
-                focused == Some(row.id.as_str()),
-                false,
-            );
+        let rows: Vec<&StepRow> = view.approvable().chain(view.system_approvable()).collect();
+        if !rows.is_empty() {
+            let n = rows.len();
+            let steps = if n == 1 { "STEP" } else { "STEPS" };
+            body.spawn(text(fonts, format!("SETUP · {n} {steps}"), SECTION));
+            for row in rows {
+                draw_step(
+                    body,
+                    fonts,
+                    pr,
+                    row,
+                    focused == Some(row.id.as_str()),
+                    false,
+                );
+            }
         }
     }
+    if !view.commands_approved {
+        draw_commands(body, fonts, view);
+    }
+    if let Some(section) = &view.system {
+        draw_section(body, fonts, view, section, None, false);
+    }
+}
+
+/// The test commands and the variables they run with.
+fn draw_commands(body: &mut Spawner, fonts: &UiFonts, view: &PlanView) {
     body.spawn(Node {
         margin: UiRect::top(px(10)),
         ..default()
     })
     .with_child(text(fonts, "TEST COMMANDS · NO NETWORK", SECTION));
     for (label, command) in &view.commands {
-        labelled(body, fonts, label, |c| {
+        labelled(body, fonts, label, LABEL_WIDTH, |c| {
             c.spawn(wrapped_text(
                 fonts,
                 command.clone(),
@@ -629,7 +806,7 @@ fn draw_body(
         });
     }
     if let Some(vars) = &view.variables {
-        labelled(body, fonts, "Variables", |c| {
+        labelled(body, fonts, "Variables", LABEL_WIDTH, |c| {
             c.spawn(wrapped_text(
                 fonts,
                 vars.clone(),
@@ -640,10 +817,14 @@ fn draw_body(
     }
 }
 
+/// The label column of the plan's and the cockpit's label grids.
+pub(super) const LABEL_WIDTH: f32 = 90.0;
+
 pub(super) fn labelled(
     body: &mut Spawner,
     fonts: &UiFonts,
     label: &str,
+    width: f32,
     content: impl FnOnce(&mut Spawner),
 ) {
     body.spawn(Node {
@@ -655,7 +836,7 @@ pub(super) fn labelled(
     })
     .with_children(|row| {
         row.spawn(Node {
-            width: px(90),
+            width: px(width),
             flex_shrink: 0.0,
             ..default()
         })
@@ -893,6 +1074,54 @@ fn draw_buttons(card: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &PlanView
     });
 }
 
+/// The footer of the plan opened to start the system.
+fn draw_system_buttons(card: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &PlanView) {
+    card.spawn(Node {
+        width: percent(100),
+        column_gap: px(10),
+        padding: UiRect::axes(px(24), px(14)),
+        align_items: AlignItems::Center,
+        border: UiRect::top(px(1)),
+        ..default()
+    })
+    .insert((BorderColor::default(), Stroke(Swatch::Line)))
+    .with_children(|row| {
+        if view.can_edit {
+            row.spawn((
+                button(fonts, "Edit recipe", Variant::Link),
+                PlanEditRecipe(pr.clone()),
+                EditRecipe(pr.clone()),
+                observe(on_edit_recipe),
+                observe(on_plan_edit_recipe),
+            ));
+        }
+        row.spawn(Node {
+            flex_grow: 1.0,
+            ..default()
+        });
+        row.spawn((
+            button(fonts, "Cancel", Variant::Secondary),
+            CancelPlan(pr.clone()),
+            observe(on_cancel),
+        ));
+        if view.offers_system() {
+            row.spawn((
+                button(fonts, "Approve", Variant::Secondary),
+                ApproveSystem(pr.clone()),
+                observe(on_approve_system),
+            ));
+            row.spawn((
+                button(fonts, "Approve and start", Variant::Primary),
+                ApproveAndStart(pr.clone()),
+                observe(on_approve_and_start),
+            ));
+        } else {
+            row.spawn(disabled_button(fonts, "Approve"));
+            row.spawn(disabled_button(fonts, "Approve and start"));
+        }
+    });
+}
+
 pub(super) fn modal_up(roots: Query<&ModalFor>) -> bool {
     roots.iter().any(|m| m.modal == Modal::TestSetup)
 }
@@ -930,11 +1159,36 @@ fn on_toggle(activate: On<Activate>, boxes: Query<&PlanStepBox>, mut models: Res
     }
 }
 
+/// The box on the SYSTEM caption: whether the system is approved with the rest.
+pub(super) fn on_toggle_system(
+    activate: On<Activate>,
+    boxes: Query<&SystemCheckBox>,
+    mut models: ResMut<TestsModels>,
+) {
+    let Ok(SystemCheckBox(pr)) = boxes.get(activate.entity) else {
+        return;
+    };
+    if let Some(model) = models.0.get_mut(pr)
+        && let Some(modal) = model.plan.as_mut()
+    {
+        modal.system_checked = !modal.system_checked;
+        model.touch();
+    }
+}
+
+/// Which approve button was clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Selected,
+    All,
+    System,
+}
+
 /// The approval a click asks for, from the plan the modal drew. `None` with a toast when the
 /// review is read-only, and `None` when nothing may be sent.
 fn approval_ask(
     pr: &PrRef,
-    all: bool,
+    kind: Approval,
     roots: &Query<(&ModalFor, &PlanBuilt)>,
     tabs: &ReviewTabs,
     app_model: &Model,
@@ -948,15 +1202,16 @@ fn approval_ask(
     let (_, built) = roots
         .iter()
         .find(|(m, _)| &m.pr == pr && m.modal == Modal::TestSetup)?;
-    let offered = if all {
-        built.view.offers_all()
-    } else {
-        built.view.offers_selected()
+    let view = &built.view;
+    let (offered, approve) = match kind {
+        Approval::Selected => (view.offers_selected(), approval(view, false)),
+        Approval::All => (view.offers_all(), approval(view, true)),
+        Approval::System => (view.offers_system(), system_approval(view)),
     };
     offered.then(|| Ask::PrepareTests {
         pr: pr.clone(),
-        recipe_hash: built.view.recipe_hash.clone(),
-        approve: approval(&built.view, all),
+        recipe_hash: view.recipe_hash.clone(),
+        approve,
     })
 }
 
@@ -977,7 +1232,7 @@ fn on_approve_selected(
     };
     send_approval(
         pr,
-        false,
+        Approval::Selected,
         &roots,
         &tabs,
         &app_model,
@@ -1005,7 +1260,7 @@ fn on_approve_all(
     };
     send_approval(
         pr,
-        true,
+        Approval::All,
         &roots,
         &tabs,
         &app_model,
@@ -1017,9 +1272,74 @@ fn on_approve_all(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn on_approve_system(
+    activate: On<Activate>,
+    buttons: Query<&ApproveSystem>,
+    roots: Query<(&ModalFor, &PlanBuilt)>,
+    tabs: Res<ReviewTabs>,
+    app_model: Res<Model>,
+    mut models: ResMut<TestsModels>,
+    mut asks: ResMut<Asks>,
+    mut toasts: ResMut<Toasts>,
+    time: Res<Time>,
+) {
+    let Ok(ApproveSystem(pr)) = buttons.get(activate.entity) else {
+        return;
+    };
+    send_approval(
+        pr,
+        Approval::System,
+        &roots,
+        &tabs,
+        &app_model,
+        &mut models,
+        &mut asks,
+        &mut toasts,
+        &time,
+    );
+}
+
+/// Approves like **Approve**, and leaves a start behind for when the setup it asked for is
+/// done, with the recipe hash the modal drew.
+#[allow(clippy::too_many_arguments)]
+fn on_approve_and_start(
+    activate: On<Activate>,
+    buttons: Query<&ApproveAndStart>,
+    roots: Query<(&ModalFor, &PlanBuilt)>,
+    tabs: Res<ReviewTabs>,
+    app_model: Res<Model>,
+    mut models: ResMut<TestsModels>,
+    mut systems: ResMut<SystemModels>,
+    mut asks: ResMut<Asks>,
+    mut toasts: ResMut<Toasts>,
+    time: Res<Time>,
+) {
+    let Ok(ApproveAndStart(pr)) = buttons.get(activate.entity) else {
+        return;
+    };
+    let sent = send_approval(
+        pr,
+        Approval::System,
+        &roots,
+        &tabs,
+        &app_model,
+        &mut models,
+        &mut asks,
+        &mut toasts,
+        &time,
+    );
+    if let Some(hash) = sent {
+        let model = systems.0.entry(pr.clone()).or_default();
+        model.start_after_setup = Some(hash);
+        model.touch();
+    }
+}
+
+/// Sends the approval the click asks for, once. Returns the recipe hash it carried.
+#[allow(clippy::too_many_arguments)]
 fn send_approval(
     pr: &PrRef,
-    all: bool,
+    kind: Approval,
     roots: &Query<(&ModalFor, &PlanBuilt)>,
     tabs: &ReviewTabs,
     app_model: &Model,
@@ -1027,7 +1347,7 @@ fn send_approval(
     asks: &mut Asks,
     toasts: &mut Toasts,
     time: &Time,
-) {
+) -> Option<String> {
     // The drawn view still offers the button until the next redraw: a second activation in
     // the same frame must not send again.
     if models
@@ -1035,15 +1355,18 @@ fn send_approval(
         .get(pr)
         .is_some_and(|m| m.pending.is_some() || m.plan.as_ref().is_some_and(|p| p.sending))
     {
-        return;
+        return None;
     }
-    let Some(ask) = approval_ask(pr, all, roots, tabs, app_model, toasts, time) else {
-        return;
+    let ask = approval_ask(pr, kind, roots, tabs, app_model, toasts, time)?;
+    let hash = match &ask {
+        Ask::PrepareTests { recipe_hash, .. } => recipe_hash.clone(),
+        _ => String::new(),
     };
     asks.send(ask);
     if let Some(model) = models.0.get_mut(pr) {
         model.sent(TestsAskKind::Prepare);
     }
+    Some(hash)
 }
 
 fn on_copy_log(
@@ -1123,6 +1446,7 @@ mod tests {
             hint: None,
             state,
             approved: false,
+            tail: None,
         }
     }
 
@@ -1519,6 +1843,24 @@ mod tests {
                 .is_empty(),
             "a step that is no longer failed keeps no log"
         );
+    }
+
+    #[test]
+    fn a_window_opened_after_the_failure_shows_the_kept_output() {
+        let (mut app, pr) = tests_app();
+        let mut steps = base_steps();
+        steps[0].state = failed_state();
+        steps[0].tail = Some("Updating crates.io index\nerror: no network\n\n".into());
+        let view = needs_setup(&app, &pr, "h1", steps);
+        testing::open_tests(&mut app, &pr, view);
+        open_modal(&mut app, &pr);
+        assert!(testing::shows(&mut app, "error: no network"));
+        // A step that did not fail draws no output, even with one.
+        let mut steps = base_steps();
+        steps[0].tail = Some("stale output".into());
+        let view = needs_setup(&app, &pr, "h1", steps);
+        testing::open_tests(&mut app, &pr, view);
+        assert!(!testing::shows(&mut app, "stale output"));
     }
 
     #[test]
