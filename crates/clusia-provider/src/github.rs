@@ -59,6 +59,9 @@ pub fn search_query(filter: PrFilter) -> &'static str {
     match filter {
         PrFilter::Assigned => "is:pr is:open archived:false review-requested:@me",
         PrFilter::Mine => "is:pr is:open archived:false author:@me",
+        PrFilter::Related => {
+            "is:pr is:open archived:false reviewed-by:@me -author:@me -review-requested:@me"
+        }
     }
 }
 
@@ -78,6 +81,8 @@ pub struct GitHub {
     rejected: AtomicBool,
     /// The login the token belongs to; a new token makes a new client, so it cannot go stale.
     viewer_login: tokio::sync::OnceCell<String>,
+    /// The viewer's teams, asked for once per client.
+    pub(crate) my_teams: tokio::sync::OnceCell<Vec<crate::assigned::MyTeam>>,
     /// Full URL → (ETag, body) for conditional requests.
     cache: Mutex<HashMap<String, CacheEntry>>,
 }
@@ -405,6 +410,7 @@ impl GitHub {
             token,
             rejected: AtomicBool::new(false),
             viewer_login: tokio::sync::OnceCell::new(),
+            my_teams: tokio::sync::OnceCell::new(),
             cache: Mutex::new(HashMap::new()),
         })
     }
@@ -869,6 +875,8 @@ impl GitHub {
                 draft: p.draft,
                 updated_at: p.updated_at,
                 comments: p.comments + p.review_comments,
+                requested_at: None,
+                attention: Default::default(),
             },
             base_ref: p.base.name,
             head_ref: p.head.name,
@@ -899,6 +907,8 @@ fn summary_from_issue(item: IssueItem) -> Result<PrSummary, ProviderError> {
         draft: item.draft,
         updated_at: item.updated_at,
         comments: item.comments,
+        requested_at: None,
+        attention: Default::default(),
     })
 }
 

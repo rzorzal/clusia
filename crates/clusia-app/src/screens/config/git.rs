@@ -17,7 +17,7 @@ use crate::bridge::{Ask, Asks, Toasts};
 use crate::fonts::UiFonts;
 use crate::snapshot::Snapshot;
 use crate::theme::Swatch;
-use crate::ui::kit::{Type, Variant, button, text};
+use crate::ui::kit::{Type, Variant, button, text, toggle};
 
 #[derive(Component, Debug)]
 pub struct PasteToken;
@@ -52,6 +52,9 @@ pub struct GitView {
     pub problem: Option<String>,
     pub poll: String,
     pub poll_error: Option<String>,
+    /// Assigned also lists team requests that went to a teammate.
+    pub team_requests: bool,
+    pub team_requests_error: Option<String>,
 }
 
 pub fn view(snap: &Snapshot, rejected: &HashMap<String, String>) -> GitView {
@@ -68,6 +71,8 @@ pub fn view(snap: &Snapshot, rejected: &HashMap<String, String>) -> GitView {
         problem: auth.and_then(|a| a.error.clone()),
         poll: g.poll_interval_secs.to_string(),
         poll_error: rejected.get("github.poll_interval_secs").cloned(),
+        team_requests: snap.config.lists.include_team_requests,
+        team_requests_error: rejected.get("lists.include_team_requests").cloned(),
     }
 }
 
@@ -213,6 +218,24 @@ pub fn build(p: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &GitView, last_sy
         64.0,
         "seconds · 15 to 3600",
         &v.poll_error,
+    );
+    row(
+        p,
+        fonts,
+        "Team review requests",
+        |r| {
+            r.spawn((
+                toggle(v.team_requests),
+                setter(
+                    "lists.include_team_requests",
+                    (!v.team_requests).to_string(),
+                ),
+            ));
+        },
+        "On: Assigned also lists reviews requested from your teams that GitHub handed to a teammate.",
+        v.team_requests_error
+            .as_deref()
+            .map(|m| ("lists.include_team_requests", m)),
     );
     row(
         p,

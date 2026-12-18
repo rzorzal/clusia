@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use clusia_core::PrFilter;
+use clusia_core::{Attention, MyVerdict, PrFilter};
 use clusia_protocol::{Command, Event, Reply, SyncState, SyncStatus, topics};
 use common::{TestDaemon, test_options};
 use serde_json::json;
@@ -110,8 +110,130 @@ async fn list_prs_waits_for_first_sync() {
         sync_of(c.request(Command::GetSyncStatus).await.unwrap()).state,
         SyncState::Online
     );
-    // The first sync ran once: one request per list.
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    // The first sync ran once: one search per list.
+    let searches = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/search/issues")
+        .count();
+    assert_eq!(searches, 2);
+    d.stop().await;
+}
+
+fn graph_pr(number: u64, repo: &str) -> serde_json::Value {
+    let (owner, name) = repo.split_once('/').unwrap();
+    json!({
+        "number": number, "title": format!("PR {number}"),
+        "url": format!("https://github.com/{repo}/pull/{number}"),
+        "isDraft": false, "updatedAt": "2026-10-01T12:00:00Z", "headRefOid": "new",
+        "repository": { "name": name, "owner": { "login": owner } },
+        "author": { "login": "hubot" }, "comments": { "totalCount": 0 }
+    })
+}
+
+#[tokio::test]
+async fn assigned_gets_request_times_and_the_related_list_team_requests_and_my_reviews() {
+    use wiremock::matchers::body_string_contains;
+    let server = MockServer::start().await;
+    mount_lists(&server, vec![issue(7, "acme/widgets")], vec![], None).await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": "mona" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("MyTeams"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "viewer": {
+            "organizations": { "nodes": [ { "login": "acme", "teams": { "nodes": [ { "slug": "core" } ] } } ] }
+        } } })))
+        .mount(&server)
+        .await;
+    let mut requested = graph_pr(7, "acme/widgets");
+    requested["timelineItems"] = json!({ "nodes": [
+        { "createdAt": "2026-10-02T08:00:00Z", "requestedReviewer": { "login": "mona" } }
+    ] });
+    let mut team = graph_pr(8, "acme/widgets");
+    team["timelineItems"] = json!({ "nodes": [
+        { "createdAt": "2026-10-03T08:00:00Z", "requestedReviewer": { "slug": "core" } }
+    ] });
+    let mut reviewed = graph_pr(9, "octo/site");
+    reviewed["reviews"] =
+        json!({ "nodes": [ { "state": "APPROVED", "commit": { "oid": "old" } } ] });
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("AssignedContext"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+            "requested": { "nodes": [requested] },
+            "reviewed": { "nodes": [reviewed] },
+            "team0": { "nodes": [team] }
+        } })))
+        .mount(&server)
+        .await;
+    let d = daemon_for(&server, Some("tok")).await;
+    let mut c = d.client().await;
+    let assigned = prs_of(
+        c.request(Command::ListPrs {
+            filter: PrFilter::Assigned,
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        assigned[0].requested_at.as_deref(),
+        Some("2026-10-02T08:00:00Z")
+    );
+    let related = prs_of(
+        c.request(Command::ListPrs {
+            filter: PrFilter::Related,
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        related.iter().map(|p| &p.attention).collect::<Vec<_>>(),
+        [
+            &Attention::Team {
+                slug: "core".into()
+            },
+            &Attention::Reviewed {
+                verdict: MyVerdict::Approved,
+                new_commits: true
+            }
+        ]
+    );
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn the_lists_stand_when_the_related_query_fails() {
+    let server = MockServer::start().await;
+    mount_lists(&server, vec![issue(7, "acme/widgets")], vec![], None).await;
+    let d = daemon_for(&server, Some("tok")).await;
+    let mut c = d.client().await;
+    let assigned = prs_of(
+        c.request(Command::ListPrs {
+            filter: PrFilter::Assigned,
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].requested_at, None);
+    assert_eq!(
+        sync_of(c.request(Command::GetSyncStatus).await.unwrap()).state,
+        SyncState::Online
+    );
+    let related = prs_of(
+        c.request(Command::ListPrs {
+            filter: PrFilter::Related,
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(related.is_empty());
     d.stop().await;
 }
 

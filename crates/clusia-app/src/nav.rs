@@ -1028,6 +1028,8 @@ mod tests {
                 draft: false,
                 updated_at: String::new(),
                 comments: 0,
+                requested_at: None,
+                attention: Default::default(),
             });
         testing::settle(&mut app);
         let track = track_of(&mut app);

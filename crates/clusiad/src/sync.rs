@@ -128,11 +128,42 @@ pub(crate) fn status_for_error(
     }
 }
 
-async fn fetch_lists(gh: &GitHub) -> Result<PrLists, ProviderError> {
-    Ok(PrLists {
+async fn fetch_lists(shared: &Shared, gh: &GitHub, now: i64) -> Result<PrLists, ProviderError> {
+    let mut lists = PrLists {
         assigned: gh.list_prs(PrFilter::Assigned).await?,
         mine: gh.list_prs(PrFilter::Mine).await?,
-    })
+        related: Vec::new(),
+    };
+    let include_teams = shared.config.read().await.lists.include_team_requests;
+    match gh.assigned_context(include_teams, now).await {
+        Ok(ctx) => {
+            for p in &mut lists.assigned {
+                p.requested_at = ctx.requested_at.get(&p.pr).cloned();
+            }
+            lists.related = ctx.related;
+        }
+        // The lists GitHub's search gave stand without it; the last request times and
+        // related pull requests stay until a sync reads them again.
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read review requests and recent reviews");
+            let before = shared.prs.read().await;
+            for p in &mut lists.assigned {
+                p.requested_at = before
+                    .assigned
+                    .iter()
+                    .find(|b| b.pr == p.pr)
+                    .and_then(|b| b.requested_at.clone());
+            }
+            let listed: Vec<_> = lists.assigned.iter().map(|p| p.pr.clone()).collect();
+            lists.related = before
+                .related
+                .iter()
+                .filter(|p| !listed.contains(&p.pr))
+                .cloned()
+                .collect();
+        }
+    }
+    Ok(lists)
 }
 
 async fn store_lists(shared: &Shared, lists: PrLists) {
@@ -233,7 +264,7 @@ async fn sync_locked(shared: &Shared) -> SyncStatus {
     let now = now_unix();
     let last = shared.sync.read().await.last_sync_unix;
     let result = match github_client(shared).await {
-        Ok(Some(gh)) => fetch_lists(&gh).await.map(Some),
+        Ok(Some(gh)) => fetch_lists(shared, &gh, now).await.map(Some),
         Ok(None) => Ok(None),
         Err(e) => Err(e),
     };

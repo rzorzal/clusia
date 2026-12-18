@@ -335,6 +335,18 @@ async fn fetch(client: &mut Client, snap: &mut Snapshot, what: Refresh) -> Resul
             },
         )
         .await?;
+        let related = request(
+            client,
+            Command::ListPrs {
+                filter: PrFilter::Related,
+            },
+        )
+        .await?;
+        // A daemon without the related list leaves it empty.
+        snap.related = match related {
+            Reply::Prs(prs) => prs,
+            _ => Vec::new(),
+        };
         let both = matches!((&assigned, &mine), (Reply::Prs(_), Reply::Prs(_)));
         if let Reply::Prs(prs) = assigned {
             snap.assigned = prs;

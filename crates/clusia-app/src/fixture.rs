@@ -45,9 +45,10 @@ use clusia_core::tests::{
 };
 use clusia_core::time::civil_from_days;
 use clusia_core::{
-    ActivitySummary, Anchor, ChecksSummary, Config, DayCount, Draft, DraftItem, DraftKind,
-    FileDiff, HistoryStats, IssueComment, ItemStatus, Origin, PrConversation, PrDetail, PrRef,
-    PrSummary, Review, ReviewInfo, ReviewState, ReviewThread, Role, Side, ThreadPost,
+    ActivitySummary, Anchor, Attention, ChecksSummary, Config, DayCount, Draft, DraftItem,
+    DraftKind, FileDiff, HistoryStats, IssueComment, ItemStatus, MyVerdict, Origin, PrConversation,
+    PrDetail, PrRef, PrSummary, Review, ReviewInfo, ReviewState, ReviewThread, Role, Side,
+    ThreadPost,
 };
 use clusia_protocol::{
     AgentLogEntry, AuthInfo, CallsIndexState, CheckState, CheckStatus, CodeLine, DiagramCode,
@@ -73,6 +74,8 @@ pub fn demo(now: i64) -> Snapshot {
             draft,
             updated_at: rfc3339(now - age),
             comments: 2,
+            requested_at: None,
+            attention: Default::default(),
         };
     let review = |repo: &str, number: u64, title: &str, state, items, age: i64| ReviewSummary {
         pr: PrRef::new("rzorzal", repo, number).expect("valid demo ref"),
@@ -114,6 +117,29 @@ pub fn demo(now: i64) -> Snapshot {
                 8 * day,
                 false,
             ),
+        ],
+        related: vec![
+            PrSummary {
+                requested_at: Some(rfc3339(now - 2 * 3600)),
+                attention: Attention::Team {
+                    slug: "core".into(),
+                },
+                ..pr(
+                    "clusia",
+                    66,
+                    "perf: cache the call graph",
+                    "mona",
+                    2 * 3600,
+                    false,
+                )
+            },
+            PrSummary {
+                attention: Attention::Reviewed {
+                    verdict: MyVerdict::ChangesRequested,
+                    new_commits: true,
+                },
+                ..pr("site", 9, "Search box on the docs", "octo", 1800, false)
+            },
         ],
         mine: vec![
             pr(
@@ -409,6 +435,8 @@ pub fn demo_review(now: i64) -> (ReviewView, Vec<NewsItem>) {
             draft: false,
             updated_at: rfc3339(now - 300),
             comments: 5,
+            requested_at: None,
+            attention: Default::default(),
         },
         base_ref: "main".into(),
         head_ref: "octo:auth-refresh".into(),

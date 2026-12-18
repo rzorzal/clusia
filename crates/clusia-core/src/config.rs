@@ -532,7 +532,7 @@ pub struct Media {
 }
 
 /// How the pull request lists (tray and Home) are ordered, filtered and narrowed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lists {
     pub assigned_sort: ListSort,
@@ -543,6 +543,21 @@ pub struct Lists {
     pub filter: String,
     /// Only this repository (`owner/repo`); empty shows all.
     pub repository: String,
+    /// Assigned also lists reviews requested from a team of mine that went to a teammate.
+    pub include_team_requests: bool,
+}
+
+impl Default for Lists {
+    fn default() -> Self {
+        Self {
+            assigned_sort: ListSort::Requested,
+            saved_sort: ListSort::default(),
+            mine_sort: ListSort::default(),
+            filter: String::new(),
+            repository: String::new(),
+            include_team_requests: true,
+        }
+    }
 }
 
 pub const MAX_FILTER_CHARS: usize = 200;
@@ -1009,6 +1024,9 @@ pub fn strip_reserved_flags_for(kind: HarnessKind, args: &[String]) -> Vec<Strin
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ListSort {
+    /// Most recently requested first (Assigned only); `updated` when the request time is
+    /// unknown.
+    Requested,
     /// Most recently updated first.
     #[default]
     Updated,
@@ -1021,17 +1039,27 @@ pub enum ListSort {
 }
 
 impl ListSort {
+    /// The next sort of a list without request times (Mine, Saved).
     pub fn next(self) -> Self {
         match self {
+            Self::Requested | Self::Number => Self::Updated,
             Self::Updated => Self::Oldest,
             Self::Oldest => Self::Repository,
             Self::Repository => Self::Number,
-            Self::Number => Self::Updated,
+        }
+    }
+
+    /// The next sort of Assigned, which also sorts by request time.
+    pub fn next_assigned(self) -> Self {
+        match self {
+            Self::Number => Self::Requested,
+            other => other.next(),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Requested => "Requested",
             Self::Updated => "Updated",
             Self::Oldest => "Oldest",
             Self::Repository => "Repository",
@@ -1041,6 +1069,7 @@ impl ListSort {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Requested => "requested",
             Self::Updated => "updated",
             Self::Oldest => "oldest",
             Self::Repository => "repository",
@@ -1049,9 +1078,15 @@ impl ListSort {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Updated, Self::Oldest, Self::Repository, Self::Number]
-            .into_iter()
-            .find(|v| v.as_str() == s)
+        [
+            Self::Requested,
+            Self::Updated,
+            Self::Oldest,
+            Self::Repository,
+            Self::Number,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == s)
     }
 }
 
@@ -1077,6 +1112,11 @@ impl Lists {
             }
             "lists.filter" => self.filter = value.to_string(),
             "lists.repository" => self.repository = value.to_string(),
+            "lists.include_team_requests" => {
+                if let Ok(on) = value.parse() {
+                    self.include_team_requests = on;
+                }
+            }
             _ => {}
         }
         *self != before
@@ -1408,8 +1448,9 @@ mod tests {
     #[test]
     fn list_preferences_default_and_cycle() {
         let c = Config::default();
-        assert_eq!(c.lists.assigned_sort, ListSort::Updated);
+        assert_eq!(c.lists.assigned_sort, ListSort::Requested);
         assert_eq!(c.lists.saved_sort, ListSort::Updated);
+        assert!(c.lists.include_team_requests);
         assert_eq!(c.lists.filter, "");
         assert_eq!(c.lists.repository, "");
         let mut s = ListSort::Updated;
@@ -1420,6 +1461,18 @@ mod tests {
         }
         assert_eq!(seen, ["Updated", "Oldest", "Repository", "Number"]);
         assert_eq!(s, ListSort::Updated);
+        let mut s = ListSort::Requested;
+        let mut seen = vec![];
+        for _ in 0..5 {
+            seen.push(s.label());
+            s = s.next_assigned();
+        }
+        assert_eq!(
+            seen,
+            ["Requested", "Updated", "Oldest", "Repository", "Number"]
+        );
+        assert_eq!(s, ListSort::Requested);
+        assert_eq!(ListSort::Requested.next(), ListSort::Updated);
         assert_eq!(ListSort::parse("repository"), Some(ListSort::Repository));
         assert_eq!(ListSort::parse("bogus"), None);
         assert_eq!(ListSort::Oldest.as_str(), "oldest");
@@ -1446,8 +1499,12 @@ mod tests {
                 mine_sort: ListSort::Updated,
                 filter: "auth".into(),
                 repository: "rzorzal/clusia".into(),
+                include_team_requests: true,
             }
         );
+        assert!(l.apply("lists.include_team_requests", "false"));
+        assert!(!l.include_team_requests);
+        assert!(!l.apply("lists.include_team_requests", "maybe"));
     }
 
     #[test]

@@ -33,6 +33,8 @@ use crate::story::Stories;
 pub(crate) struct PrLists {
     pub assigned: Vec<PrSummary>,
     pub mine: Vec<PrSummary>,
+    /// Shown under Assigned: team requests handed to a teammate, then recent reviews.
+    pub related: Vec<PrSummary>,
 }
 
 /// Head SHA and the parsed files fetched for it.

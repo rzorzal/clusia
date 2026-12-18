@@ -125,6 +125,9 @@ pub enum PrFilter {
     Assigned,
     /// Authored by me.
     Mine,
+    /// Shown under Assigned without a pending request: requested from a team of mine and
+    /// handed to a teammate, or reviewed by me lately (see [`Attention`]).
+    Related,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +140,57 @@ pub struct PrSummary {
     /// As GitHub reports it (RFC 3339).
     pub updated_at: String,
     pub comments: u64,
+    /// When the review was requested from me or my team (RFC 3339), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Attention::is_requested")]
+    pub attention: Attention,
+}
+
+/// Why a pull request is in the Assigned list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Attention {
+    /// My review is requested, directly or through a team that still holds the request.
+    #[default]
+    Requested,
+    /// Requested from my team `slug`, then handed to a teammate.
+    Team { slug: String },
+    /// I reviewed it lately and no review is requested from me now.
+    Reviewed {
+        verdict: MyVerdict,
+        /// The head moved after my review.
+        new_commits: bool,
+    },
+}
+
+impl Attention {
+    pub fn is_requested(&self) -> bool {
+        *self == Attention::Requested
+    }
+}
+
+/// The state of my latest review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MyVerdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+}
+
+impl MyVerdict {
+    /// GitHub's review state (`APPROVED`, …); `None` for a pending or unknown one.
+    pub fn from_github(state: &str) -> Option<Self> {
+        match state {
+            "APPROVED" => Some(Self::Approved),
+            "CHANGES_REQUESTED" => Some(Self::ChangesRequested),
+            "COMMENTED" => Some(Self::Commented),
+            "DISMISSED" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

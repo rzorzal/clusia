@@ -494,6 +494,8 @@ mod tests {
             draft: false,
             updated_at: "2026-09-20T10:00:00Z".into(),
             comments: 0,
+            requested_at: None,
+            attention: Default::default(),
         }
     }
 
@@ -784,11 +786,12 @@ mod tests {
     #[test]
     fn sort_control_cycles_that_list() {
         let l = layout(&view(3, false, false));
+        let assigned = text_rects(&l, "Requested ▾");
         let controls = text_rects(&l, "Updated ▾");
-        assert_eq!(controls.len(), 2, "one per list");
-        let (x, y) = center(controls[1]);
-        assert_eq!(l.hit(x, y), Some(&Action::CycleSort(ListId::Saved)));
+        assert_eq!((assigned.len(), controls.len()), (1, 1), "one per list");
         let (x, y) = center(controls[0]);
+        assert_eq!(l.hit(x, y), Some(&Action::CycleSort(ListId::Saved)));
+        let (x, y) = center(assigned[0]);
         assert_eq!(l.hit(x, y), Some(&Action::CycleSort(ListId::Assigned)));
     }
 

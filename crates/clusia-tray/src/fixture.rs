@@ -1,7 +1,9 @@
 //! Demo data for `--render` (generic and `rzorzal/*` only).
 
 use clusia_core::config::EventKind;
-use clusia_core::{ActivitySummary, DayCount, Lists, PrRef, PrSummary, ReviewState};
+use clusia_core::{
+    ActivitySummary, Attention, DayCount, Lists, MyVerdict, PrRef, PrSummary, ReviewState,
+};
 use clusia_protocol::message::InboxItem;
 use clusia_protocol::{ReviewSummary, SyncState, SyncStatus};
 
@@ -31,6 +33,8 @@ fn pr(repo: &str, n: u64, title: &str, updated: i64, draft: bool) -> PrSummary {
         draft,
         updated_at: rfc3339(updated),
         comments: 2,
+        requested_at: None,
+        attention: Default::default(),
     }
 }
 
@@ -62,6 +66,25 @@ pub fn demo(now: i64) -> Snapshot {
                 false,
             ),
             pr("blog", 30, "Fix broken RSS links", now - 9 * 86_400, false),
+        ],
+        related: vec![
+            PrSummary {
+                attention: Attention::Team { slug: "web".into() },
+                ..pr("site", 14, "Search box on the docs", now - 2 * 3600, false)
+            },
+            PrSummary {
+                attention: Attention::Reviewed {
+                    verdict: MyVerdict::ChangesRequested,
+                    new_commits: true,
+                },
+                ..pr(
+                    "clusia",
+                    88,
+                    "fix: retry the sync after sleep",
+                    now - 3600,
+                    false,
+                )
+            },
         ],
         mine: vec![pr(
             "clusia",
