@@ -17,7 +17,7 @@ use clusia_core::{DayCount, ListSort, PrRef, ReviewState};
 use clusia_protocol::{ReviewSummary, SyncState, SyncStatus, WindowTarget};
 use clusia_view::heatmap::levels;
 use clusia_view::lists::{
-    Entry, RepoChip, clamp_page, is_saved, narrow, page_count, repo_chips, step_page,
+    Entry, RepoChip, active_repo, clamp_page, is_saved, narrow, page_count, repo_chips, step_page,
 };
 use clusia_view::status::{Tone, format_age, status_line};
 
@@ -50,6 +50,8 @@ pub struct HomeState {
     /// `query` was taken from the config once a snapshot arrived.
     pub seeded: bool,
     pub pages: HashMap<ListId, usize>,
+    /// The saved repository was checked against the first loaded lists.
+    pub repo_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +101,11 @@ pub struct ListView {
     pub title: &'static str,
     /// Rows after filtering, across pages.
     pub total: usize,
+    /// Beside the title: `total`, or while the chip or the filter narrows the list
+    /// `8 of 21 · blog`.
+    pub count: String,
+    /// The chip or the filter narrows the list, so the header offers **Show all**.
+    pub narrowed: bool,
     pub sort: ListSort,
     pub rows: Vec<RowView>,
     pub page: usize,
@@ -156,8 +163,15 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
     } else {
         prefs.filter.as_str()
     };
-    let repo = prefs.repository.as_str();
     let saved: Vec<&ReviewSummary> = snap.reviews.iter().filter(|r| is_saved(r.state)).collect();
+    let listed = || {
+        snap.assigned
+            .iter()
+            .chain(&snap.mine)
+            .map(|p| &p.pr)
+            .chain(saved.iter().map(|r| &r.pr))
+    };
+    let repo = active_repo(listed(), &prefs.repository);
     let oldest = snap
         .assigned
         .iter()
@@ -255,16 +269,19 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
         },
     ];
 
-    let chips = repo_chips(
-        snap.assigned
-            .iter()
-            .chain(&snap.mine)
-            .map(|p| &p.pr)
-            .chain(saved.iter().map(|r| &r.pr)),
-        repo,
-    );
+    let chips = repo_chips(listed(), repo);
     let filtering = !query.trim().is_empty() || !repo.is_empty();
+    let scope: Vec<String> = [
+        repo.split_once('/').map(|(_, name)| name.to_string()),
+        Some(query.trim())
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("“{q}”")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let list = |id: ListId, title, sort, entries: Vec<Entry>, empty, loaded: bool| {
+        let all = entries.len();
         let narrowed = narrow(entries, query, repo, sort);
         let total = narrowed.len();
         let page = clamp_page(state.pages.get(&id).copied().unwrap_or(0), total, PAGE_SIZE);
@@ -272,6 +289,12 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
             id,
             title,
             total,
+            count: if filtering {
+                format!("{total} of {all} · {}", scope.join(" · "))
+            } else {
+                total.to_string()
+            },
+            narrowed: filtering,
             sort,
             rows: narrowed
                 .iter()
@@ -490,6 +513,10 @@ pub struct PageButton(pub ListId, pub i8);
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct ChipButton(pub Option<String>);
 
+/// A list header's **Show all**: clears the repository chip and the filter.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct ShowAllButton;
+
 #[derive(Component, Debug)]
 pub struct SearchField;
 
@@ -531,6 +558,7 @@ impl Plugin for HomePlugin {
             Update,
             (
                 seed_query,
+                drop_stale_repo,
                 build_home,
                 live_query,
                 commit_filter,
@@ -559,6 +587,27 @@ fn seed_query(
         fresh.allow_newlines = false;
         *editable = fresh;
         field.committed = state.query.clone();
+    }
+}
+
+/// Once the lists first load, clears a saved repository none of them has a pull request in
+/// any more, as clicking **All** would (the view already falls back to every repository).
+fn drop_stale_repo(mut state: ResMut<HomeState>, mut asks: ResMut<Asks>, mut model: ResMut<Model>) {
+    if state.repo_checked || !model.snapshot.lists_loaded {
+        return;
+    }
+    state.repo_checked = true;
+    let snap = &model.snapshot;
+    let saved = snap.reviews.iter().filter(|r| is_saved(r.state));
+    let listed = snap
+        .assigned
+        .iter()
+        .chain(&snap.mine)
+        .map(|p| &p.pr)
+        .chain(saved.map(|r| &r.pr));
+    let repo = &snap.config.lists.repository;
+    if !repo.is_empty() && active_repo(listed, repo).is_empty() {
+        set_config(&mut asks, &mut model, "lists.repository", "");
     }
 }
 
@@ -1027,7 +1076,16 @@ fn list_card(p: &mut ChildSpawnerCommands, fonts: &UiFonts, list: &ListView) {
     ))
     .with_children(|h| {
         h.spawn(text(fonts, list.title, Type::STRONG));
-        h.spawn(text(fonts, list.total.to_string(), Type::META));
+        h.spawn(text(fonts, list.count.clone(), Type::META));
+        if list.narrowed {
+            h.spawn((
+                button(fonts, "Show all", Variant::Ghost),
+                ShowAllButton,
+                observe(on_show_all),
+            ))
+            .entry::<Node>()
+            .and_modify(|mut node| node.padding = UiRect::ZERO);
+        }
         h.spawn(Node {
             flex_grow: 1.0,
             ..default()
@@ -1222,6 +1280,32 @@ fn on_chip(
     }
 }
 
+/// Clears the repository chip and the filter, as clicking **All** and emptying the field would.
+fn on_show_all(
+    _: On<Activate>,
+    mut asks: ResMut<Asks>,
+    mut model: ResMut<Model>,
+    mut state: ResMut<HomeState>,
+    mut fields: Query<(&mut EditableText, &mut Field), With<SearchField>>,
+) {
+    state.pages.clear();
+    state.query.clear();
+    for (mut editable, mut field) in &mut fields {
+        let mut fresh = EditableText::new("");
+        fresh.allow_newlines = false;
+        *editable = fresh;
+        field.committed.clear();
+    }
+    let lists = &model.snapshot.config.lists;
+    let (repo, filter) = (!lists.repository.is_empty(), !lists.filter.is_empty());
+    if repo {
+        set_config(&mut asks, &mut model, "lists.repository", "");
+    }
+    if filter {
+        set_config(&mut asks, &mut model, "lists.filter", "");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,6 +1437,124 @@ mod tests {
         let totals: Vec<usize> = v.lists.iter().map(|l| l.total).collect();
         assert_eq!(totals, [1, 1, 1]);
         assert!(v.chips.iter().any(|c| c.selected && c.label == "blog"));
+    }
+
+    #[test]
+    fn list_headers_say_how_much_the_chip_and_filter_leave_out() {
+        let mut snap = fixture::demo(NOW);
+        let v = view(&snap, &HomeState::default());
+        let counts: Vec<(&str, bool)> = v
+            .lists
+            .iter()
+            .map(|l| (l.count.as_str(), l.narrowed))
+            .collect();
+        assert_eq!(counts, [("7", false), ("3", false), ("2", false)]);
+
+        snap.config.lists.repository = "rzorzal/blog".into();
+        let v = view(&snap, &HomeState::default());
+        assert_eq!(v.lists[0].count, "1 of 7 · blog");
+        assert!(v.lists.iter().all(|l| l.narrowed));
+        let chips: Vec<&str> = v.chips.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            chips,
+            ["All", "blog", "clusia", "site"],
+            "the selected chip comes right after All"
+        );
+
+        snap.config.lists.repository = "rzorzal/site".into();
+        let chips: Vec<String> = view(&snap, &HomeState::default())
+            .chips
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(chips, ["All", "site", "blog", "clusia"]);
+
+        snap.config.lists.repository = String::new();
+        let state = HomeState {
+            query: " auth ".into(),
+            seeded: true,
+            ..HomeState::default()
+        };
+        assert_eq!(view(&snap, &state).lists[0].count, "1 of 7 · “auth”");
+        snap.config.lists.repository = "rzorzal/clusia".into();
+        assert_eq!(
+            view(&snap, &state).lists[0].count,
+            "1 of 7 · clusia · “auth”"
+        );
+    }
+
+    #[test]
+    fn a_saved_repository_without_pull_requests_falls_back_to_all() {
+        let mut snap = fixture::demo(NOW);
+        snap.config.lists.repository = "rzorzal/gone".into();
+        let v = view(&snap, &HomeState::default());
+        let totals: Vec<usize> = v.lists.iter().map(|l| l.total).collect();
+        assert_eq!(totals, [7, 3, 2]);
+        assert!(v.lists.iter().all(|l| !l.narrowed));
+        assert!(v.chips[0].selected && v.chips.iter().filter(|c| c.selected).count() == 1);
+
+        let mut app = testing::app(snap);
+        testing::settle(&mut app);
+        assert_eq!(
+            testing::recorded(&mut app),
+            [Ask::SetConfig {
+                key: "lists.repository".into(),
+                value: String::new()
+            }],
+            "cleared as clicking All would"
+        );
+        assert_eq!(testing::count::<ShowAllButton>(&mut app), 0);
+        app.update();
+        assert_eq!(testing::recorded(&mut app), [], "only once");
+    }
+
+    #[test]
+    fn a_listed_saved_repository_is_kept() {
+        let mut snap = fixture::demo(NOW);
+        snap.config.lists.repository = "rzorzal/blog".into();
+        let mut app = testing::app(snap);
+        testing::settle(&mut app);
+        assert_eq!(testing::recorded(&mut app), []);
+    }
+
+    #[test]
+    fn show_all_clears_the_chip_and_the_filter() {
+        let mut snap = fixture::demo(NOW);
+        snap.config.lists.repository = "rzorzal/blog".into();
+        snap.config.lists.filter = "fix".into();
+        let mut app = testing::app(snap);
+        testing::settle(&mut app);
+        assert_eq!(testing::count::<ShowAllButton>(&mut app), 3, "one per list");
+        let show = testing::find::<ShowAllButton>(&mut app, |_| true);
+        testing::activate(&mut app, show);
+        assert_eq!(
+            testing::recorded(&mut app),
+            [
+                Ask::SetConfig {
+                    key: "lists.repository".into(),
+                    value: String::new()
+                },
+                Ask::SetConfig {
+                    key: "lists.filter".into(),
+                    value: String::new()
+                }
+            ]
+        );
+        assert_eq!(app.world().resource::<HomeState>().query, "");
+        let field = testing::find::<SearchField>(&mut app, |_| true);
+        assert_eq!(
+            app.world()
+                .get::<EditableText>(field)
+                .unwrap()
+                .value()
+                .to_string(),
+            ""
+        );
+        testing::set_config_locally(&mut app, "lists.repository", "");
+        testing::set_config_locally(&mut app, "lists.filter", "");
+        testing::settle(&mut app);
+        assert_eq!(testing::count::<ShowAllButton>(&mut app), 0);
+        assert_eq!(testing::count::<HomeRow>(&mut app), 4 + 3 + 2);
     }
 
     #[test]

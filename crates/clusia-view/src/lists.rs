@@ -101,7 +101,18 @@ pub struct RepoChip {
     pub selected: bool,
 }
 
-/// "All" plus one chip per repository, A–Z by short name. No chips for fewer than two
+/// `selected` when one of `prs` is in that repository, else `""` (every repository): a saved
+/// repository whose pull requests have all closed would otherwise leave every list empty.
+pub fn active_repo<'a, 's>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &'s str) -> &'s str {
+    if selected.is_empty() || prs.into_iter().any(|pr| pr.slug() == selected) {
+        selected
+    } else {
+        ""
+    }
+}
+
+/// "All", the selected repository, then the others A–Z by short name, so the selected chip is
+/// never the one left out of a row too narrow for all of them. No chips for fewer than two
 /// repositories, unless one is selected (so the user can always clear it). A short name used
 /// under two owners shows the full `owner/repo` for both.
 pub fn repo_chips<'a>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &str) -> Vec<RepoChip> {
@@ -129,16 +140,17 @@ pub fn repo_chips<'a>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &str) 
         repo: None,
         selected: selected.is_empty(),
     }];
-    chips.extend(
-        repos
-            .into_iter()
-            .zip(labels)
-            .map(|((_, full), label)| RepoChip {
-                selected: selected == full,
-                repo: Some(full),
-                label,
-            }),
-    );
+    let mut rest: Vec<RepoChip> = repos
+        .into_iter()
+        .zip(labels)
+        .map(|((_, full), label)| RepoChip {
+            selected: selected == full,
+            repo: Some(full),
+            label,
+        })
+        .collect();
+    rest.sort_by_key(|c| !c.selected);
+    chips.extend(rest);
     chips
 }
 
@@ -279,12 +291,30 @@ mod tests {
         let kept = repo_chips(&refs[..1], "rzorzal/site");
         assert_eq!(kept.len(), 2, "a selected repository keeps its chip");
         assert!(kept[1].selected && !kept[0].selected);
+        let picked = repo_chips(&refs, "rzorzal/site");
+        let labels: Vec<&str> = picked.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["All", "site", "blog"],
+            "the selected chip comes first"
+        );
+        assert!(picked[1].selected);
         let twins = [p("octo/site#1"), p("acme/site#2")];
         let labels: Vec<String> = repo_chips(&twins, "")
             .into_iter()
             .map(|c| c.label)
             .collect();
         assert_eq!(labels, ["All", "acme/site", "octo/site"]);
+    }
+
+    #[test]
+    fn a_repository_without_pull_requests_falls_back_to_every_repository() {
+        let p = |s: &str| s.parse::<PrRef>().unwrap();
+        let refs = [p("rzorzal/site#1"), p("rzorzal/blog#2")];
+        assert_eq!(active_repo(&refs, "rzorzal/blog"), "rzorzal/blog");
+        assert_eq!(active_repo(&refs, "rzorzal/gone"), "");
+        assert_eq!(active_repo(&refs, ""), "");
+        assert_eq!(active_repo(&[], "rzorzal/blog"), "");
     }
 
     #[test]

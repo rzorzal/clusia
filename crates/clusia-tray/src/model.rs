@@ -385,7 +385,19 @@ impl TrayModel {
                 self.prefs.saved_sort,
             ),
         };
-        lists::narrow(v, &self.prefs.filter, &self.prefs.repository, sort)
+        lists::narrow(v, &self.prefs.filter, self.repo(), sort)
+    }
+
+    /// The saved repository, or `""` once none of the listed pull requests is in it.
+    fn repo(&self) -> &str {
+        let s = &self.snapshot;
+        let refs = s.assigned.iter().map(|p| &p.pr).chain(
+            s.reviews
+                .iter()
+                .filter(|r| is_saved(r.state))
+                .map(|r| &r.pr),
+        );
+        lists::active_repo(refs, &self.prefs.repository)
     }
 
     fn section(&self, id: ListId, now: i64, web: &str) -> Section {
@@ -402,7 +414,7 @@ impl TrayModel {
                 Entry::Review(r) => review_row(r, web, now),
             })
             .collect();
-        let filtering = !self.prefs.filter.trim().is_empty() || !self.prefs.repository.is_empty();
+        let filtering = !self.prefs.filter.trim().is_empty() || !self.repo().is_empty();
         let (title, sort, empty) = match id {
             ListId::Assigned => (
                 "Assigned to me",
@@ -431,7 +443,7 @@ impl TrayModel {
                 .filter(|r| is_saved(r.state))
                 .map(|r| &r.pr),
         );
-        lists::repo_chips(refs, &self.prefs.repository)
+        lists::repo_chips(refs, self.repo())
             .into_iter()
             .map(|c| Chip {
                 label: c.label,
@@ -1037,6 +1049,22 @@ mod tests {
             m.take_writes(),
             vec![("lists.repository".to_string(), String::new())]
         );
+    }
+
+    #[test]
+    fn a_repository_with_no_listed_pull_requests_shows_every_repository() {
+        let mut m = TrayModel::new(false);
+        let mut prs = many(2);
+        prs[1].pr.repo = "blog".into();
+        m.apply(snap(prs));
+        m.handle(&Action::Repository(Some("rzorzal/gone".into())));
+        m.take_writes();
+        let v = m.view(NOW);
+        assert_eq!(v.sections[0].total, 2);
+        assert_eq!(v.sections[1].empty, "No saved reviews");
+        let selected: Vec<_> = v.chips.iter().filter(|c| c.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].label, "All");
     }
 
     #[test]
