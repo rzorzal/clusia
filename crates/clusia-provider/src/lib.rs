@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod github;
 pub mod graphql;
+pub mod history;
 pub mod notifications;
 
 pub use auth::{AuthError, Token, TokenOrigin, TokenSources, gh_token, resolve_token};

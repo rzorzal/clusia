@@ -25,6 +25,7 @@ mod tests {
             .map(|&count| DayCount {
                 date: "2026-10-01".into(),
                 count,
+                ..Default::default()
             })
             .collect()
     }

@@ -61,6 +61,26 @@ pub struct Stat {
     pub accent: bool,
 }
 
+/// One day of the heatmap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeatCell {
+    /// 0–4, by the day's reviews against the busiest day.
+    pub level: u8,
+    /// A review that day was published with Clúsia; else every one was done elsewhere.
+    pub via_clusia: bool,
+    /// What hovering the day shows, e.g. `Dec 12 · 3 reviews · 2 via Clúsia`; empty for the
+    /// cells before the history starts and after today.
+    pub label: String,
+}
+
+impl HeatCell {
+    const BLANK: HeatCell = HeatCell {
+        level: 0,
+        via_clusia: false,
+        label: String::new(),
+    };
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
     pub pr: PrRef,
@@ -91,8 +111,10 @@ pub struct HomeView {
     pub headline: String,
     /// Text and whether it is a warning.
     pub sync: (String, bool),
-    /// `WEEKS * 7` levels 0–4, oldest first, one column per week.
-    pub heat: Vec<u8>,
+    /// `WEEKS * 7` days, oldest first, one column per week.
+    pub heat: Vec<HeatCell>,
+    /// Under the heatmap once GitHub's history is in: Clúsia's share of every review.
+    pub share: Option<String>,
     /// Week column and month name where a month starts.
     pub months: Vec<(usize, &'static str)>,
     pub stats: Vec<Stat>,
@@ -161,27 +183,50 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
     };
 
     let days = WEEKS * 7;
+    let history = snap.activity.as_ref().and_then(|a| a.history.as_ref());
     let (heat, months) = match &snap.activity {
         Some(a) => {
             let (recent, pad) = week_aligned(&a.heatmap);
-            let mut heat = vec![0; pad];
-            heat.extend(levels(recent));
-            heat.resize(days, 0); // the rest of today's week
+            let mut heat = vec![HeatCell::BLANK; pad];
+            heat.extend(
+                recent
+                    .iter()
+                    .zip(levels(recent))
+                    .map(|(d, level)| heat_cell(d, level, history.is_some())),
+            );
+            heat.resize(days, HeatCell::BLANK); // the rest of today's week
             (heat, month_labels(recent, pad))
         }
-        None => (vec![0; days], Vec::new()),
+        None => (vec![HeatCell::BLANK; days], Vec::new()),
     };
+    let share = history.map(|h| match h.total {
+        0 => "No reviews in the last 6 months".to_string(),
+        total => format!(
+            "{}% via Clúsia · {} of {total} reviews in 6 months",
+            h.total_via_clusia * 100 / total,
+            h.total_via_clusia
+        ),
+    });
 
     let avg = snap.activity.as_ref().and_then(|a| a.avg_review_secs);
+    // Only Clúsia knows when a review was first opened, so this one is Clúsia's alone.
+    const AVG_DETAIL: &str = "first open to publish, in Clúsia";
     let (avg_value, avg_unit, avg_detail) = match avg {
-        Some(s) if s < 3600 => (
-            (s / 60).max(1).to_string(),
-            "m",
-            "from first open to publish",
-        ),
-        Some(s) if s < 86_400 => ((s / 3600).to_string(), "h", "from first open to publish"),
-        Some(s) => ((s / 86_400).to_string(), "d", "from first open to publish"),
+        Some(s) if s < 3600 => ((s / 60).max(1).to_string(), "m", AVG_DETAIL),
+        Some(s) if s < 86_400 => ((s / 3600).to_string(), "h", AVG_DETAIL),
+        Some(s) => ((s / 86_400).to_string(), "d", AVG_DETAIL),
         None => ("–".to_string(), "", "no reviews published yet"),
+    };
+    let (week_value, week_detail) = match (history, &snap.activity) {
+        (Some(h), _) => (
+            h.this_week,
+            format!("{} via Clúsia", h.this_week_via_clusia),
+        ),
+        (None, Some(a)) => (
+            a.published_this_week,
+            format!("{} in total", a.published_total),
+        ),
+        (None, None) => (0, "no activity yet".to_string()),
     };
     let stats = vec![
         Stat {
@@ -202,17 +247,10 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
             accent: false,
         },
         Stat {
-            value: snap
-                .activity
-                .as_ref()
-                .map_or(0, |a| a.published_this_week)
-                .to_string(),
+            value: week_value.to_string(),
             unit: "",
             label: "Reviews this week",
-            detail: snap.activity.as_ref().map_or_else(
-                || "no activity yet".to_string(),
-                |a| format!("{} in total", a.published_total),
-            ),
+            detail: week_detail,
             accent: true,
         },
     ];
@@ -282,6 +320,7 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
         headline,
         sync: sync_pill(snap.sync.as_ref(), &snap.config.github.host, now),
         heat,
+        share,
         months,
         stats,
         chips,
@@ -354,6 +393,41 @@ fn row(e: &Entry, now: i64) -> RowView {
     }
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `Dec 12` from `2026-12-12`.
+fn short_date(date: &str) -> String {
+    let month = date
+        .get(5..7)
+        .and_then(|m| m.parse::<usize>().ok())
+        .filter(|m| (1..=12).contains(m));
+    let day = date.get(8..10).and_then(|d| d.parse::<u32>().ok());
+    match (month, day) {
+        (Some(m), Some(d)) => format!("{} {d}", MONTHS[m - 1]),
+        _ => date.to_string(),
+    }
+}
+
+/// A day's cell. Without GitHub's history every count is Clúsia's own.
+fn heat_cell(day: &DayCount, level: u8, history: bool) -> HeatCell {
+    let reviews = match day.count {
+        0 => "no reviews".to_string(),
+        1 => "1 review".to_string(),
+        n => format!("{n} reviews"),
+    };
+    let mut label = format!("{} · {reviews}", short_date(&day.date));
+    if history && day.via_clusia > 0 {
+        label.push_str(&format!(" · {} via Clúsia", day.via_clusia));
+    }
+    HeatCell {
+        level,
+        via_clusia: !history || day.via_clusia > 0,
+        label,
+    }
+}
+
 /// 0 = Sunday … 6 = Saturday, from a `YYYY-MM-DD` date.
 fn weekday(date: &str) -> Option<usize> {
     let n = |r: std::ops::Range<usize>| date.get(r)?.parse::<u32>().ok();
@@ -379,9 +453,6 @@ fn week_aligned(days: &[DayCount]) -> (&[DayCount], usize) {
 /// Where each month starts, by week column. A first label that would crowd the second one
 /// (fewer than 3 columns apart) is dropped.
 fn month_labels(days: &[DayCount], pad: usize) -> Vec<(usize, &'static str)> {
-    const NAMES: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let mut marks: Vec<(usize, &'static str)> = Vec::new();
     let mut last = None;
     for col in 0..WEEKS {
@@ -397,7 +468,7 @@ fn month_labels(days: &[DayCount], pad: usize) -> Vec<(usize, &'static str)> {
             continue;
         };
         if last != Some(month) {
-            marks.push((col, NAMES[month - 1]));
+            marks.push((col, MONTHS[month - 1]));
             last = Some(month);
         }
     }
@@ -425,8 +496,20 @@ pub struct SearchField;
 #[derive(Component, Default)]
 pub(crate) struct HeaderPart(Option<(String, (String, bool))>);
 
+type HeatBuilt = (Vec<HeatCell>, Vec<(usize, &'static str)>, Option<String>);
+
 #[derive(Component, Default)]
-pub(crate) struct HeatPart(Option<(Vec<u8>, Vec<(usize, &'static str)>)>);
+pub(crate) struct HeatPart(Option<HeatBuilt>);
+
+/// A heatmap day; hovering it shows its label in place of [`HEAT_CAPTION`].
+#[derive(Component, Debug, Clone)]
+pub(crate) struct HeatDay(String);
+
+/// The text beside "Review activity": the period, or the hovered day.
+#[derive(Component)]
+pub(crate) struct HeatCaption;
+
+const HEAT_CAPTION: &str = "Last 6 months";
 
 #[derive(Component, Default)]
 pub(crate) struct StatsPart(Option<Vec<Stat>>);
@@ -452,6 +535,7 @@ impl Plugin for HomePlugin {
                 live_query,
                 commit_filter,
                 rebuild_home.run_if(home_changed),
+                heat_hover,
             )
                 .chain()
                 .after(NavSystems),
@@ -669,11 +753,13 @@ fn rebuild_home(
         part.0 = Some(built);
     }
     for (e, mut part) in &mut heats {
-        let built = (v.heat.clone(), v.months.clone());
+        let built = (v.heat.clone(), v.months.clone(), v.share.clone());
         if part.0.as_ref() == Some(&built) {
             continue;
         }
-        refill(&mut commands, e, |p| heatmap(p, fonts, &v.heat, &v.months));
+        refill(&mut commands, e, |p| {
+            heatmap(p, fonts, &v.heat, &v.months, v.share.as_deref());
+        });
         part.0 = Some(built);
     }
     for (e, mut part) in &mut stats {
@@ -777,11 +863,32 @@ fn header(p: &mut ChildSpawnerCommands, fonts: &UiFonts, headline: &str, sync: &
     });
 }
 
+/// Shows the hovered day's label beside the title, and the period when no day is hovered.
+fn heat_hover(
+    changed: Query<(), (With<HeatDay>, Changed<Hovered>)>,
+    days: Query<(&HeatDay, &Hovered)>,
+    mut captions: Query<&mut Text, With<HeatCaption>>,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    let label = days
+        .iter()
+        .find(|(_, hovered)| hovered.get())
+        .map_or(HEAT_CAPTION, |(day, _)| day.0.as_str());
+    for mut caption in &mut captions {
+        if caption.0 != label {
+            caption.0 = label.to_string();
+        }
+    }
+}
+
 fn heatmap(
     p: &mut ChildSpawnerCommands,
     fonts: &UiFonts,
-    heat: &[u8],
+    heat: &[HeatCell],
     months: &[(usize, &'static str)],
+    share: Option<&str>,
 ) {
     p.spawn(Node {
         column_gap: px(10),
@@ -790,7 +897,7 @@ fn heatmap(
     })
     .with_children(|c| {
         c.spawn(text(fonts, "Review activity", Type::STRONG));
-        c.spawn(text(fonts, "Last 6 months", Type::META));
+        c.spawn((text(fonts, HEAT_CAPTION, Type::META), HeatCaption));
     });
     p.spawn(Node {
         display: Display::Grid,
@@ -802,14 +909,22 @@ fn heatmap(
         ..default()
     })
     .with_children(|g| {
-        for &level in heat {
-            g.spawn(panel(
+        for cell in heat {
+            let swatch = if cell.via_clusia {
+                Swatch::Heat(cell.level)
+            } else {
+                Swatch::HeatElsewhere(cell.level)
+            };
+            let mut day = g.spawn(panel(
                 Node {
                     border_radius: BorderRadius::all(px(2)),
                     ..default()
                 },
-                Swatch::Heat(level),
+                swatch,
             ));
+            if !cell.label.is_empty() {
+                day.insert((HeatDay(cell.label.clone()), Hovered::default()));
+            }
         }
     });
     p.spawn(Node {
@@ -830,6 +945,38 @@ fn heatmap(
                 children![text(fonts, name, Type::META)],
             ));
         }
+    });
+    let Some(share) = share else {
+        return;
+    };
+    p.spawn(Node {
+        column_gap: px(6),
+        align_items: AlignItems::Center,
+        flex_wrap: FlexWrap::Wrap,
+        ..default()
+    })
+    .with_children(|r| {
+        let key = |r: &mut ChildSpawnerCommands, swatch, label: &str| {
+            r.spawn(panel(
+                Node {
+                    width: px(9),
+                    height: px(9),
+                    border_radius: BorderRadius::all(px(2)),
+                    ..default()
+                },
+                swatch,
+            ));
+            r.spawn((
+                text(fonts, label.to_string(), Type::META),
+                Node {
+                    margin: UiRect::right(px(8)),
+                    ..default()
+                },
+            ));
+        };
+        key(r, Swatch::Heat(4), "via Clúsia");
+        key(r, Swatch::HeatElsewhere(4), "elsewhere");
+        r.spawn(text(fonts, share.to_string(), Type::META));
     });
 }
 
@@ -1132,19 +1279,42 @@ mod tests {
         );
         assert_eq!(v.sync, ("Synced 1m ago · github.com".to_string(), false));
         assert_eq!(v.heat.len(), WEEKS * 7);
-        assert!(v.heat.iter().any(|&l| l > 0));
+        assert!(v.heat.iter().any(|c| c.level > 0 && c.via_clusia));
+        assert!(
+            v.heat.iter().any(|c| c.level > 0 && !c.via_clusia),
+            "the demo shows both tones"
+        );
         assert_eq!(
             (v.stats[0].value.as_str(), v.stats[0].detail.as_str()),
             ("7", "oldest 8 days")
         );
-        assert_eq!((v.stats[1].value.as_str(), v.stats[1].unit), ("45", "m"));
         assert_eq!(
             (
-                v.stats[2].value.as_str(),
-                v.stats[2].detail.as_str(),
+                v.stats[1].value.as_str(),
+                v.stats[1].unit,
+                v.stats[1].detail.as_str()
+            ),
+            ("45", "m", "first open to publish, in Clúsia")
+        );
+        let h = fixture::demo(NOW).activity.unwrap().history.unwrap();
+        assert_eq!(
+            (
+                v.stats[2].value.clone(),
+                v.stats[2].detail.clone(),
                 v.stats[2].accent
             ),
-            ("12", "140 in total", true)
+            (
+                h.this_week.to_string(),
+                format!("{} via Clúsia", h.this_week_via_clusia),
+                true
+            )
+        );
+        assert!(
+            v.share
+                .as_deref()
+                .is_some_and(|s| s.contains("% via Clúsia · ")),
+            "{:?}",
+            v.share
         );
         let chips: Vec<&str> = v.chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(chips, ["All", "blog", "clusia", "site"]);
@@ -1205,7 +1375,8 @@ mod tests {
         let v = view(&snap, &HomeState::default());
         assert_eq!(v.headline, "Nothing is waiting for your review.");
         assert!(v.sync.1, "signed out is a warning");
-        assert_eq!(v.heat, vec![0; WEEKS * 7]);
+        assert_eq!(v.heat, vec![HeatCell::BLANK; WEEKS * 7]);
+        assert_eq!(v.share, None);
         assert!(v.months.is_empty());
         assert_eq!(
             (v.stats[1].value.as_str(), v.stats[1].detail.as_str()),
@@ -1248,9 +1419,63 @@ mod tests {
                 DayCount {
                     date: format!("{y:04}-{m:02}-{d:02}"),
                     count: 1,
+                    via_clusia: 1,
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn days_say_how_many_reviews_and_how_many_via_clusia() {
+        let day = |count, via_clusia| DayCount {
+            date: "2026-12-12".into(),
+            count,
+            via_clusia,
+        };
+        let cell = heat_cell(&day(3, 2), 3, true);
+        assert_eq!(cell.label, "Dec 12 · 3 reviews · 2 via Clúsia");
+        assert!(cell.via_clusia);
+        let elsewhere = heat_cell(&day(1, 0), 1, true);
+        assert_eq!(elsewhere.label, "Dec 12 · 1 review");
+        assert!(!elsewhere.via_clusia, "a lighter tone");
+        assert_eq!(heat_cell(&day(0, 0), 0, true).label, "Dec 12 · no reviews");
+        // Clúsia's own log only: every review is Clúsia's, even from a daemon that sends no split.
+        let local = heat_cell(&day(2, 0), 2, false);
+        assert_eq!(
+            (local.label.as_str(), local.via_clusia),
+            ("Dec 12 · 2 reviews", true)
+        );
+    }
+
+    #[test]
+    fn without_github_history_home_shows_clusias_own_counts() {
+        let mut snap = fixture::demo(NOW);
+        snap.activity.as_mut().unwrap().history = None;
+        let v = view(&snap, &HomeState::default());
+        assert_eq!(v.share, None);
+        assert!(
+            v.heat.iter().all(|c| c.level == 0 || c.via_clusia),
+            "one tone"
+        );
+        assert_eq!(
+            (v.stats[2].value.as_str(), v.stats[2].detail.as_str()),
+            ("12", "140 in total")
+        );
+    }
+
+    #[test]
+    fn hovering_a_day_shows_its_label_beside_the_title() {
+        let mut app = testing::app(fixture::demo(NOW));
+        testing::settle(&mut app);
+        assert!(testing::shows(&mut app, HEAT_CAPTION));
+        let day = testing::find::<HeatDay>(&mut app, |d| d.0.contains("via Clúsia"));
+        let label = app.world().get::<HeatDay>(day).unwrap().0.clone();
+        app.world_mut().entity_mut(day).insert(Hovered(true));
+        testing::settle(&mut app);
+        assert!(testing::shows(&mut app, &label), "{label}");
+        app.world_mut().entity_mut(day).insert(Hovered(false));
+        testing::settle(&mut app);
+        assert!(testing::shows(&mut app, HEAT_CAPTION));
     }
 
     #[test]
@@ -1290,10 +1515,13 @@ mod tests {
         assert_eq!(v.heat.len(), WEEKS * 7);
         assert_eq!(
             &v.heat[..5],
-            [0; 5],
+            vec![HeatCell::BLANK; 5],
             "Sunday to Thursday are before the history"
         );
-        assert!(v.heat[5] > 0, "Friday 09-04 is row 5 of the first column");
+        assert!(
+            v.heat[5].level > 0,
+            "Friday 09-04 is row 5 of the first column"
+        );
         assert_eq!(v.months, [(0, "Sep")]);
     }
 

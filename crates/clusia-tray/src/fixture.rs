@@ -99,11 +99,13 @@ pub fn demo(now: i64) -> Snapshot {
                 .map(|i: u32| DayCount {
                     date: String::new(),
                     count: (i * 7 + i / 5) % 6 * u32::from(i % 7 < 5),
+                    ..Default::default()
                 })
                 .collect(),
             published_this_week: 12,
             published_total: 140,
             avg_review_secs: Some(2700),
+            history: None,
         }),
         sync: Some(SyncStatus {
             state: SyncState::Online,

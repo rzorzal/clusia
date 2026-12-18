@@ -136,6 +136,7 @@ pub fn apply(snap: &mut Snapshot, event: Event) -> (Refresh, Option<WindowTarget
         }
         Event::GiphyKeyChanged => r.giphy = true,
         Event::PrsUpdated { .. } => r.lists = true,
+        Event::ActivityChanged => r.activity = true,
         Event::SyncChanged(status) => {
             r.auth = snap.sync.as_ref().map(|s| s.state) != Some(status.state);
             r.first_run = r.auth;
@@ -362,6 +363,8 @@ mod tests {
             },
         );
         assert!(r.lists && !r.config);
+        let (r, _) = apply(&mut s, Event::ActivityChanged);
+        assert!(r.activity && !r.lists, "the review history arrived");
         let (r, _) = apply(
             &mut s,
             Event::ReviewChanged {

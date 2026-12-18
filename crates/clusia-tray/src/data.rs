@@ -83,6 +83,10 @@ fn refresh_for(event: Event, snap: &mut Snapshot, send: &impl Fn(Update)) -> Ref
             lists: true,
             ..Refresh::default()
         },
+        Event::ActivityChanged => Refresh {
+            activity: true,
+            ..Refresh::default()
+        },
         Event::SyncChanged(status) => {
             snap.sync = Some(status);
             Refresh::default()
