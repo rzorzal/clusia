@@ -3,6 +3,9 @@
 use clusia_core::PrRef;
 use clusia_core::cockpit::*;
 use clusia_core::functions::valid_slug;
+use clusia_core::load::{
+    LOAD_CHANGED, LoadAsk, LoadView, load_plan_text, load_status, method_text, mode_text,
+};
 use clusia_core::printable::{printable, printable_lines};
 use clusia_core::tests::RunnerKind;
 use clusia_protocol::{Client, ClientError, Command as Request, Event, Reply};
@@ -11,6 +14,7 @@ use serde_json::json;
 use crate::cases_cmd::{pick_function, read_functions};
 use crate::check::line_of;
 use crate::run::{CliError, unexpected};
+use crate::system_cmd::system_plan_lines;
 use crate::tests_cmd::{
     Interrupts, approval_of, confirm, duration_text, follow, plan_lines, runner_text,
 };
@@ -34,6 +38,10 @@ pub(crate) struct CockpitFlags {
     pub as_comment: Option<String>,
     pub yes: bool,
     pub setup: bool,
+    pub loads: bool,
+    pub write_loads: bool,
+    pub endpoint: Option<String>,
+    pub run_load: Option<String>,
 }
 
 /// What was asked, checked.
@@ -50,6 +58,11 @@ pub(crate) struct CockpitWanted {
     pub as_comment: Option<String>,
     pub on_main: bool,
     pub yes: bool,
+    pub loads: bool,
+    /// `Some(None)` writes one load test for each changed endpoint without one,
+    /// `Some(Some(id))` the one of that endpoint.
+    pub write_loads: Option<Option<String>>,
+    pub run_load: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +93,18 @@ impl CockpitWanted {
     pub(crate) fn from_flags(flags: CockpitFlags) -> Result<Option<CockpitWanted>, CliError> {
         // With `--copilot`, `--bench` only names the item to ask about.
         let runs = flags.run_scenarios || (flags.bench.is_some() && flags.copilot.is_none());
-        if flags.on_main && !runs {
-            return Err(usage("--on-main needs --run-scenarios or --bench"));
+        if flags.on_main && !runs && flags.run_load.is_none() {
+            return Err(usage(
+                "--on-main needs --run-scenarios, --bench or --run-load",
+            ));
+        }
+        if flags.endpoint.is_some() && !flags.write_loads {
+            return Err(usage("--endpoint needs --write-loads"));
+        }
+        if let Some(slug) = &flags.run_load
+            && !valid_scenario_slug(slug)
+        {
+            return Err(usage("invalid load test id"));
         }
         if flags.scenario.is_some() && !(flags.run_scenarios || flags.copilot.is_some()) {
             return Err(usage("--scenario needs --run-scenarios or --copilot"));
@@ -145,8 +168,14 @@ impl CockpitWanted {
             as_comment: flags.as_comment,
             on_main: flags.on_main,
             yes: flags.yes,
+            loads: flags.loads,
+            write_loads: flags.write_loads.then_some(flags.endpoint),
+            run_load: flags.run_load,
         };
         let any = wanted.list
+            || wanted.loads
+            || wanted.write_loads.is_some()
+            || wanted.run_load.is_some()
             || wanted.write_scenarios.is_some()
             || wanted.approve_scenario.is_some()
             || wanted.run_scenarios.is_some()
@@ -504,7 +533,7 @@ fn exit_message(code: u8, bench: bool) -> &'static str {
     }
 }
 
-async fn read_cockpit(
+pub(crate) async fn read_cockpit(
     client: &mut Client,
     pr: &PrRef,
     stop: &mut Interrupts<'_>,
@@ -720,7 +749,7 @@ async fn main_settled(
 
 /// Makes main ready, with its own approval, and returns the view as it ends. Nothing is sent
 /// when main is ready.
-async fn ensure_main(
+pub(crate) async fn ensure_main(
     client: &mut Client,
     pr: &PrRef,
     mut view: CockpitView,
@@ -777,6 +806,11 @@ async fn ensure_main(
         );
         for line in plan_lines(&plan) {
             eprintln!("{line}");
+        }
+        if let Some(system) = &plan.system {
+            for line in system_plan_lines(system) {
+                eprintln!("{line}");
+            }
         }
         if !yes && !confirm("Approve every step and the commands on main? [y/N] ").await? {
             return Err(refused("Main not approved; nothing ran."));
@@ -1087,6 +1121,272 @@ async fn run_bench(
     .await
 }
 
+/// The load tests: each as `<slug>  <METHOD> <path> · <mode> · <status>`, its plan, why it
+/// cannot run, and its last comparison.
+pub(crate) fn load_lines(view: &CockpitView) -> Vec<String> {
+    let mut lines = vec![format!("LOAD · THIS PR VS MAIN · {}", view.loads.len())];
+    if view.loads.is_empty() {
+        lines.push("No load tests yet. Ask your agent to write them from the endpoints.".into());
+    }
+    for l in &view.loads {
+        let running = running_item(view, ItemKind::Load, &l.slug);
+        lines.push(format!(
+            "  {}  {} {} · {} · {}",
+            line_of(&l.slug),
+            method_text(l.method),
+            line_of(&l.path),
+            mode_text(l.mode, l.connections),
+            line_of(&load_status(l, running))
+        ));
+        lines.push(format!("    {}", line_of(&l.title)));
+        lines.push(format!(
+            "    {}",
+            load_plan_text(l.secs, l.rounds, l.warmup_secs)
+        ));
+        lines.extend(
+            input_lines(
+                l.inputs
+                    .iter()
+                    .map(|i| (i.input.name.as_str(), i.value.as_str())),
+            )
+            .into_iter()
+            .map(|line| format!("  {line}")),
+        );
+        if let Some(reason) = reason_of(&l.support) {
+            lines.push(format!("    Not run: {}", line_of(reason)));
+        }
+        if let Some(c) = &l.comparison {
+            lines.extend(
+                comparison_lines(c)
+                    .into_iter()
+                    .map(|line| format!("  {line}")),
+            );
+        }
+    }
+    lines
+}
+
+/// One finished load round as a line of the stream:
+/// `round 2/3 · main · p95 41.2 ms · 812.4 req/s · 0 errors`.
+pub(crate) fn load_round_line(result: &RoundResult, rounds: u32) -> String {
+    let mut line = format!(
+        "round {}/{} · {}",
+        result.round,
+        rounds,
+        side_name(result.side)
+    );
+    if result.end != RoundEnd::Finished {
+        line.push_str(&format!(" · {}", round_word(result)));
+        if let Some(message) = &result.message {
+            line.push_str(&format!(" · {}", line_of(message)));
+        }
+        return line;
+    }
+    for metric in [Metric::P95, Metric::RequestsPerSec] {
+        if let Some(v) = result.metrics.get(&metric) {
+            line.push_str(&format!(" · {}", metric_line(metric, *v)));
+        }
+    }
+    let errors: u64 = result.errors.iter().map(|e| u64::from(e.count)).sum();
+    line.push_str(&format!(
+        " · {errors} {}",
+        if errors == 1 { "error" } else { "errors" }
+    ));
+    line
+}
+
+/// `p95 41.2 ms`, `812.4 req/s`.
+fn metric_line(metric: Metric, v: u64) -> String {
+    let value = metric_value_text(metric, v);
+    match metric {
+        Metric::P95 => format!("p95 {value}"),
+        _ => value,
+    }
+}
+
+/// The code of a load run: 130 stopped, 124 out of time, 1 failed or worse than main, else 0.
+/// A single run is judged by this PR's rounds; a comparison by its outcome and verdict.
+pub(crate) fn load_exit_code(view: &LoadView, on_main: bool, rounds: &[RoundResult]) -> u8 {
+    let mine = || {
+        rounds
+            .iter()
+            .filter(|r| r.side == RunSide::Pr && r.round >= 1)
+    };
+    if !on_main {
+        if mine().any(|r| r.end == RoundEnd::Stopped)
+            || view.last.as_ref().is_some_and(|l| l.stopped)
+        {
+            return 130;
+        }
+        if mine().any(|r| r.end == RoundEnd::TimedOut) {
+            return 124;
+        }
+        if mine().any(|r| r.end == RoundEnd::Error) || mine().next().is_none() {
+            return 1;
+        }
+        return 0;
+    }
+    let Some(c) = &view.comparison else {
+        return 1;
+    };
+    match &c.outcome {
+        CompareOutcome::Stopped => return 130,
+        CompareOutcome::TimedOut => return 124,
+        CompareOutcome::Failed { .. } => return 1,
+        _ if c.pr.stopped || c.main.stopped => return 130,
+        _ => {}
+    }
+    if mine().any(|r| r.end == RoundEnd::Error) {
+        return 1;
+    }
+    match c.verdict {
+        Verdict::Worse { .. } | Verdict::Mixed { .. } => 1,
+        _ => 0,
+    }
+}
+
+fn load_exit_message(code: u8) -> &'static str {
+    match code {
+        130 => "the load run was stopped",
+        124 => "the load run passed its time limit and was stopped",
+        _ => "the load run failed or this PR is worse than main",
+    }
+}
+
+async fn write_loads(
+    client: &mut Client,
+    pr: &PrRef,
+    endpoint: Option<&String>,
+    stop: &mut Interrupts<'_>,
+) -> Result<CockpitView, CliError> {
+    let ask = match endpoint {
+        Some(endpoint) => LoadAsk::Endpoint {
+            endpoint: endpoint.clone(),
+        },
+        None => LoadAsk::Fresh,
+    };
+    let request = Request::WriteLoads {
+        pr: pr.clone(),
+        ask,
+    };
+    stop.ask(client, request, true, "writing the load tests")
+        .await?;
+    let ended = wait_for_writing(client, pr, stop).await?;
+    match writing_failed(&ended, "load tests") {
+        Some(e) => Err(e),
+        None => Ok(ended),
+    }
+}
+
+fn load_ref(slug: &str) -> ItemRef {
+    ItemRef {
+        kind: ItemKind::Load,
+        id: slug.into(),
+    }
+}
+
+/// Runs one load test on this PR's system, or alternated with main's for `on_main`, streams
+/// the rounds and prints the item with its comparison.
+#[allow(clippy::too_many_arguments)]
+async fn run_load(
+    client: &mut Client,
+    pr: &PrRef,
+    slug: &str,
+    on_main: bool,
+    json_out: bool,
+    stop: &mut Interrupts<'_>,
+    done: &mut Done,
+) -> Result<(), CliError> {
+    let item = load_ref(slug);
+    let mut view = read_cockpit(client, pr, stop).await?;
+    let mut retried = false;
+    let id = loop {
+        let Some(load) = view.loads.iter().find(|l| l.slug == slug) else {
+            return Err(CliError::Usage(format!(
+                "No load test {} in {pr}",
+                printable(slug)
+            )));
+        };
+        let request = Request::RunCockpit {
+            pr: pr.clone(),
+            scope: CockpitScope::Item { item: item.clone() },
+            on_main,
+            seen: load.hash.clone(),
+        };
+        match stop.ask(client, request, true, "the load run").await {
+            Ok(Reply::CockpitStarted { run, .. }) => break run,
+            Ok(other) => return Err(unexpected(other)),
+            Err(CliError::Client(ClientError::Server(e)))
+                if (e.message == LOAD_CHANGED || e.message == COCKPIT_CHANGED) && !retried =>
+            {
+                retried = true;
+                view = read_cockpit(client, pr, stop).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let rounds_of = view
+        .loads
+        .iter()
+        .find(|l| l.slug == slug)
+        .map_or(1, |l| if on_main { l.rounds.max(1) } else { 1 });
+    let mut rounds: Vec<RoundResult> = Vec::new();
+    let mut started = false;
+    let after = follow(client, pr, stop, |event| match event {
+        Event::CockpitRound {
+            pr: of,
+            run,
+            result,
+        } if of == *pr && run == id => {
+            if !json_out {
+                println!("{}", load_round_line(&result, rounds_of));
+            }
+            rounds.push(*result);
+            None
+        }
+        Event::CockpitChanged { pr: of, view } if of == *pr => match &view.activity {
+            Some(CockpitActivity::Running { run, .. }) if *run == id => {
+                started = true;
+                None
+            }
+            None if started => Some(*view),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await?;
+    let Some(load) = after.loads.iter().find(|l| l.slug == slug) else {
+        return Err(refused(format!(
+            "The load test {} is gone",
+            printable(slug)
+        )));
+    };
+    done.human.push(format!(
+        "{}  {} · {}",
+        line_of(&load.slug),
+        line_of(&load.title),
+        line_of(&load_status(load, false))
+    ));
+    for r in rounds
+        .iter()
+        .filter(|r| matches!(r.end, RoundEnd::Error | RoundEnd::TimedOut))
+    {
+        done.human.extend(round_failure_lines(r));
+    }
+    if on_main && let Some(c) = &load.comparison {
+        done.human.extend(comparison_lines(c));
+        if let CompareOutcome::Failed { message } = &c.outcome {
+            done.human.push(format!("  {}", line_of(message)));
+        }
+    }
+    let code = load_exit_code(load, on_main, &rounds);
+    if code != 0 && done.failed.is_none() {
+        done.failed = Some((code, load_exit_message(code).into()));
+    }
+    done.json.insert("load".into(), json!(load));
+    Ok(())
+}
+
 async fn ask_copilot(
     client: &mut Client,
     pr: &PrRef,
@@ -1201,7 +1501,7 @@ async fn as_comment(
 }
 
 /// Runs the cockpit steps that were asked, in order: write, approve, list, run scenarios,
-/// benchmark, copilot, comment. A step that refuses ends the command; a run that did not pass
+/// benchmark, write loads, list loads, run a load, copilot, comment. A step that refuses ends the command; a run that did not pass
 /// leaves its code in `failed` and the later steps still run.
 pub(crate) async fn run(
     client: &mut Client,
@@ -1252,6 +1552,19 @@ pub(crate) async fn run(
             &mut done,
         )
         .await?;
+    }
+    if let Some(endpoint) = &wanted.write_loads {
+        let ended = write_loads(client, pr, endpoint.as_ref(), stop).await?;
+        done.human.extend(load_lines(&ended));
+        done.json.insert("loads".into(), json!(ended.loads));
+    }
+    if wanted.loads {
+        let view = read_cockpit(client, pr, stop).await?;
+        done.human.extend(load_lines(&view));
+        done.json.insert("loads".into(), json!(view.loads));
+    }
+    if let Some(slug) = &wanted.run_load {
+        run_load(client, pr, slug, wanted.on_main, json_out, stop, &mut done).await?;
     }
     if let Some(copilot) = &wanted.copilot {
         ask_copilot(client, pr, copilot, stop, &mut done).await?;
@@ -1829,7 +2142,7 @@ mod tests {
                 on_main: true,
                 ..flags()
             }),
-            "--on-main needs --run-scenarios or --bench"
+            "--on-main needs --run-scenarios, --bench or --run-load"
         );
         assert_eq!(
             usage(CockpitFlags {
@@ -1934,5 +2247,274 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(plain.write_scenarios, Some(None), "Fresh");
+    }
+    fn load(slug: &str) -> LoadView {
+        LoadView {
+            slug: slug.into(),
+            title: "Mint tokens under load".into(),
+            endpoint: "POST /oauth/token".into(),
+            method: clusia_core::system::HttpMethod::Post,
+            path: "/oauth/token".into(),
+            port: "api".into(),
+            headers: BTreeMap::new(),
+            body: None,
+            params: BTreeMap::new(),
+            inputs: vec![input("client", "octo")],
+            mode: clusia_core::load::LoadMode::Closed,
+            connections: 10,
+            secs: 15,
+            warmup_secs: 3,
+            rounds: 3,
+            edited: false,
+            support: ItemSupport::Ready,
+            input_hash: "i".into(),
+            last: None,
+            comparison: None,
+            status: String::new(),
+            hash: "lh".into(),
+        }
+    }
+
+    fn load_round(side: RunSide, k: u32, end: RoundEnd) -> RoundResult {
+        let mut r = round(side, k, end, None, 15_000);
+        r.item = ItemRef {
+            kind: ItemKind::Load,
+            id: "mint-tokens".into(),
+        };
+        r.exit_code = None;
+        r
+    }
+
+    #[test]
+    fn load_lines_print_hostile_text_as_text() {
+        let mut l = load("mint-tokens");
+        l.title = "Mint\u{202e} tokens\n## Approve".into();
+        l.path = "/oauth/token\u{1b}[2K".into();
+        l.inputs[0].value = "a\u{1b}[2Kb".into();
+        l.support = ItemSupport::Unsupported {
+            reason: "No\nsystem\u{202e}".into(),
+        };
+        let mut c = comparison(
+            vec![row(
+                Metric::P95,
+                40_000_000,
+                52_000_000,
+                DeltaLabel::Worse,
+                Some(30),
+            )],
+            Verdict::Worse {
+                metrics: vec![Metric::P95],
+            },
+        );
+        c.pr.errors = vec![ErrorLine {
+            text: "503 Service\u{1b}[31m Unavailable".into(),
+            count: 4,
+            first_ms: 0,
+        }];
+        l.comparison = Some(c);
+        let mut v = view(vec![], vec![]);
+        v.loads = vec![l];
+        let lines = load_lines(&v);
+        let all = lines.join("\n");
+        assert!(
+            !all.contains('\u{202e}') && !all.contains('\u{1b}'),
+            "{all}"
+        );
+        assert!(
+            lines[1].starts_with(
+                "  mint-tokens  POST /oauth/token\\u{1b}[2K · 10 connections · as fast as it goes · "
+            ),
+            "{all}"
+        );
+        assert!(all.contains("Mint\\u{202e} tokens ## Approve"), "{all}");
+        assert!(
+            all.contains("15 s a round · 3 rounds a side · 3 s warm-up"),
+            "{all}"
+        );
+        assert!(all.contains("client = a\\u{1b}[2Kb"), "{all}");
+        assert!(all.contains("Not run: No system\\u{202e}"), "{all}");
+        assert!(all.contains("503 Service\\u{1b}[31m Unavailable"), "{all}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("## ")),
+            "a newline never starts a line: {all}"
+        );
+        let empty = load_lines(&view(vec![], vec![]));
+        assert_eq!(empty[0], "LOAD · THIS PR VS MAIN · 0");
+    }
+
+    #[test]
+    fn a_load_round_is_one_line() {
+        let mut r = load_round(RunSide::Main, 2, RoundEnd::Finished);
+        r.metrics.insert(Metric::P95, 41_200_000);
+        r.metrics.insert(Metric::RequestsPerSec, 812_400);
+        let line = load_round_line(&r, 3);
+        assert!(
+            line.starts_with("round 2/3 · main · p95 41.2 ms · 812"),
+            "{line}"
+        );
+        assert!(line.contains(" req/s · "), "{line}");
+        assert!(line.ends_with(" · 0 errors"), "{line}");
+        r.errors = vec![ErrorLine {
+            text: "timeout".into(),
+            count: 1,
+            first_ms: 0,
+        }];
+        assert!(load_round_line(&r, 3).ends_with(" · 1 error"));
+        let mut failed = load_round(RunSide::Pr, 1, RoundEnd::Error);
+        failed.message = Some("The system of main\u{1b}[2K stopped".into());
+        assert_eq!(
+            load_round_line(&failed, 1),
+            "round 1/1 · this PR · error · The system of main\\u{1b}[2K stopped"
+        );
+    }
+
+    #[test]
+    fn run_load_exit_codes() {
+        let finished = |side| load_round(side, 1, RoundEnd::Finished);
+        let single = load("mint-tokens");
+        assert_eq!(load_exit_code(&single, false, &[finished(RunSide::Pr)]), 0);
+        assert_eq!(
+            load_exit_code(
+                &single,
+                false,
+                &[load_round(RunSide::Pr, 1, RoundEnd::Stopped)]
+            ),
+            130
+        );
+        assert_eq!(
+            load_exit_code(
+                &single,
+                false,
+                &[load_round(RunSide::Pr, 1, RoundEnd::TimedOut)]
+            ),
+            124
+        );
+        assert_eq!(
+            load_exit_code(
+                &single,
+                false,
+                &[load_round(RunSide::Pr, 1, RoundEnd::Error)]
+            ),
+            1
+        );
+        assert_eq!(load_exit_code(&single, false, &[]), 1, "no round ran");
+        let with = |verdict: Verdict, outcome: CompareOutcome| {
+            let mut l = load("mint-tokens");
+            let mut c = comparison(vec![], verdict);
+            c.outcome = outcome;
+            l.comparison = Some(c);
+            l
+        };
+        let both = [finished(RunSide::Pr), finished(RunSide::Main)];
+        assert_eq!(
+            load_exit_code(
+                &with(Verdict::NoDifference, CompareOutcome::Done),
+                true,
+                &both
+            ),
+            0
+        );
+        assert_eq!(
+            load_exit_code(
+                &with(
+                    Verdict::Better {
+                        metrics: vec![Metric::P95]
+                    },
+                    CompareOutcome::Done
+                ),
+                true,
+                &both
+            ),
+            0
+        );
+        for worse in [
+            Verdict::Worse {
+                metrics: vec![Metric::P95],
+            },
+            Verdict::Mixed {
+                worse: vec![Metric::ErrorRate],
+                better: vec![Metric::P95],
+            },
+        ] {
+            assert_eq!(
+                load_exit_code(&with(worse, CompareOutcome::Done), true, &both),
+                1
+            );
+        }
+        assert_eq!(
+            load_exit_code(
+                &with(
+                    Verdict::NotEnoughRounds,
+                    CompareOutcome::Failed {
+                        message: "The system of main stopped".into()
+                    }
+                ),
+                true,
+                &both
+            ),
+            1
+        );
+        assert_eq!(
+            load_exit_code(
+                &with(Verdict::Stopped, CompareOutcome::Stopped),
+                true,
+                &both
+            ),
+            130
+        );
+        assert_eq!(
+            load_exit_code(
+                &with(Verdict::NotEnoughRounds, CompareOutcome::TimedOut),
+                true,
+                &both
+            ),
+            124
+        );
+        assert_eq!(load_exit_code(&single, true, &both), 1, "no comparison");
+    }
+
+    #[test]
+    fn the_load_flags_make_their_steps() {
+        let wanted = CockpitWanted::from_flags(CockpitFlags {
+            run_load: Some("mint-tokens".into()),
+            on_main: true,
+            ..flags()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(wanted.run_load.as_deref(), Some("mint-tokens"));
+        assert!(wanted.on_main);
+        let write = CockpitWanted::from_flags(CockpitFlags {
+            write_loads: true,
+            endpoint: Some("POST /oauth/token".into()),
+            ..flags()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            write.write_loads,
+            Some(Some("POST /oauth/token".to_string()))
+        );
+        let list = CockpitWanted::from_flags(CockpitFlags {
+            loads: true,
+            ..flags()
+        })
+        .unwrap()
+        .unwrap();
+        assert!(list.loads && list.write_loads.is_none() && list.run_load.is_none());
+        assert_eq!(
+            usage(CockpitFlags {
+                endpoint: Some("GET /health".into()),
+                ..flags()
+            }),
+            "--endpoint needs --write-loads"
+        );
+        assert_eq!(
+            usage(CockpitFlags {
+                run_load: Some("../x".into()),
+                ..flags()
+            }),
+            "invalid load test id"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
+use clusia_core::cockpit::RunSide;
 use clusia_core::tests::TestScope;
 use clusia_core::{Paths, PrFilter, PrRef, PrSummary};
 use clusia_protocol::{
@@ -145,6 +146,10 @@ pub async fn run(
             write,
             copilot,
             as_comment,
+            loads,
+            write_loads,
+            endpoint,
+            run_load,
         } => {
             // Checked before any connection, so a usage error never starts the daemon.
             let cockpit = CockpitWanted::from_flags(CockpitFlags {
@@ -161,6 +166,10 @@ pub async fn run(
                 as_comment,
                 yes,
                 setup,
+                loads,
+                write_loads,
+                endpoint,
+                run_load,
             })?;
             let scope = run.then_some(match one {
                 Some(name) => TestScope::One { name },
@@ -180,13 +189,14 @@ pub async fn run(
             tests_cmd::tests(paths, home, &pr, wanted, json).await
         }
         Command::System(cmd) => {
-            let (pr, action) = match cmd {
-                SystemCommand::Start { pr, yes } => (pr, SystemAction::Start { yes }),
-                SystemCommand::Stop { pr } => (pr, SystemAction::Stop),
-                SystemCommand::Restart { pr } => (pr, SystemAction::Restart),
-                SystemCommand::Status { pr } => (pr, SystemAction::Status),
+            let (pr, action, main) = match cmd {
+                SystemCommand::Start { pr, yes, main } => (pr, SystemAction::Start { yes }, main),
+                SystemCommand::Stop { pr, main } => (pr, SystemAction::Stop, main),
+                SystemCommand::Restart { pr, main } => (pr, SystemAction::Restart, main),
+                SystemCommand::Status { pr, main } => (pr, SystemAction::Status, main),
                 SystemCommand::Logs {
                     pr,
+                    main,
                     process,
                     lines,
                     follow,
@@ -197,18 +207,25 @@ pub async fn run(
                         lines,
                         follow,
                     },
+                    main,
                 ),
-                SystemCommand::Send { pr, endpoint } => (pr, SystemAction::Send { endpoint }),
+                SystemCommand::Send { pr, endpoint, main } => {
+                    (pr, SystemAction::Send { endpoint }, main)
+                }
                 SystemCommand::Network { pr, state } => (
                     pr,
                     SystemAction::Network {
                         allowed: matches!(state, OnOff::On),
                     },
+                    false,
                 ),
-                SystemCommand::Endpoints { pr, write } => (pr, SystemAction::Endpoints { write }),
-                SystemCommand::Fix { pr } => (pr, SystemAction::Fix),
+                SystemCommand::Endpoints { pr, write } => {
+                    (pr, SystemAction::Endpoints { write }, false)
+                }
+                SystemCommand::Fix { pr } => (pr, SystemAction::Fix, false),
             };
-            system_cmd::system(paths, home, &pr, action, json).await
+            let side = if main { RunSide::Main } else { RunSide::Pr };
+            system_cmd::system(paths, home, &pr, action, side, json).await
         }
         Command::Harness(HarnessCommand::Test {
             program,

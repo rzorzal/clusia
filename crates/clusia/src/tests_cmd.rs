@@ -275,8 +275,8 @@ fn io_error(e: io::Error) -> CliError {
 pub(crate) enum StopWith {
     /// The review's test activity (`StopTests`).
     Tests,
-    /// The review's system (`StopSystem`).
-    System,
+    /// The review's system on this side (`StopSystem`).
+    System(RunSide),
     /// Nothing: the command only reads, so it just ends.
     Nothing,
 }
@@ -330,10 +330,10 @@ impl<'a> Interrupts<'a> {
             std::process::exit(130);
         }
         let (request, what) = match self.stop_with {
-            StopWith::System => (
+            StopWith::System(side) => (
                 Request::StopSystem {
                     pr: self.pr.clone(),
-                    side: RunSide::Pr,
+                    side,
                 },
                 "the system",
             ),
