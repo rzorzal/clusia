@@ -20,13 +20,18 @@ fn source() -> String {
 }
 
 /// A `clusia` and a `docker` that write every command they get to `log`. The fake `docker`
-/// answers nothing, so no test reaches a real engine through the `PATH`.
-fn recording_clusia(dir: &Path, log: &Path) {
+/// answers nothing, so no test reaches a real engine through the `PATH`. The `clusia` commands
+/// in `failing` exit 1.
+fn recording_clusia(dir: &Path, log: &Path, failing: &[&str]) {
     let path = dir.join("clusia");
+    let fails: String = failing
+        .iter()
+        .map(|command| format!("  \"{command}\") exit 1 ;;\n"))
+        .collect();
     std::fs::write(
         &path,
         format!(
-            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$1 $2 $3\" in\n  \"--json system status\") echo '{{\"state\":\"not_started\",\"spec\":{{}}}}'; exit 4 ;;\nesac\necho old\nexit 0\n",
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in\n{fails}esac\ncase \"$1 $2 $3\" in\n  \"--json system status\") echo '{{\"state\":\"not_started\",\"spec\":{{}}}}'; exit 4 ;;\nesac\necho old\nexit 0\n",
             log.display()
         ),
     )
@@ -47,10 +52,15 @@ fn recording_clusia(dir: &Path, log: &Path) {
 /// Runs the script with `args`, `stdin` typed in, and a recording `clusia` first on the `PATH`;
 /// gives back what it printed and the commands `clusia` and `docker` got.
 fn run(args: &[&str], stdin: &[u8]) -> (Output, Option<String>) {
+    run_failing(args, stdin, &[])
+}
+
+/// `run`, with the `clusia` commands in `failing` exiting 1.
+fn run_failing(args: &[&str], stdin: &[u8], failing: &[&str]) -> (Output, Option<String>) {
     let home = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let log = bin.path().join("calls.log");
-    recording_clusia(bin.path(), &log);
+    recording_clusia(bin.path(), &log, failing);
     let mut child = Command::new(script())
         .args(args)
         .env_clear()
@@ -392,4 +402,23 @@ fn it_reads_the_json_status_for_its_checks_and_stops_what_it_started() {
         .iter()
         .rposition(|l| *l == format!("system start {DEFAULT_PR}"));
     assert!(last_stop > last_start, "{calls}");
+}
+
+#[test]
+fn a_stop_or_discard_that_failed_is_stopped_again_at_the_exit() {
+    let stop = format!("system stop {DEFAULT_PR}");
+    let discard = format!("review discard {DEFAULT_PR}");
+    let (out, calls) = run_failing(
+        &[DEFAULT_PR],
+        "y\n".repeat(80).as_bytes(),
+        &[stop.as_str(), discard.as_str()],
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let calls = calls.expect("it ran");
+    assert!(
+        said.contains("Stopping the system this check started"),
+        "{said}"
+    );
+    let all: Vec<&str> = calls.lines().collect();
+    assert_eq!(all.last(), Some(&stop.as_str()), "{calls}");
 }
