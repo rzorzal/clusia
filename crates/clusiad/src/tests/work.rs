@@ -45,6 +45,21 @@ pub(super) fn cores() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
 }
 
+/// The CPUs and memory a container job asks for: the config's, held to what the engine has.
+/// The engine is asked each time, so a VM resized since the last check counts at once; one
+/// that does not answer leaves the config's values.
+pub(super) async fn limits(
+    exec: &dyn clusia_testrun::exec::Exec,
+    docker: &Docker,
+    config: &clusia_core::config::Tests,
+) -> (u32, u32) {
+    engine::capped(
+        config.cpus_for(cores()),
+        config.memory_mb,
+        engine::capacity(exec, docker).await,
+    )
+}
+
 async fn sessions_name(shared: &Shared, pr: &PrRef) -> String {
     crate::sessions::name_for(shared, pr).await
 }
@@ -625,10 +640,11 @@ fn say_step(shared: &Shared, pr: &PrRef, step: &str, state: StepState, tail: Opt
 
 /// Keeps why `step` failed until it runs again, and says so.
 fn failed(shared: &Shared, pr: &PrRef, step: &str, message: String, tail: Option<String>) {
+    let kept = tail.clone().filter(|tail| !tail.trim().is_empty());
     shared.tests.with(pr, |entry| {
         entry
             .step_failures
-            .insert(step.to_string(), message.clone());
+            .insert(step.to_string(), (message.clone(), kept));
         entry.facts = None;
     });
     say_step(shared, pr, step, StepState::Failed { message }, tail);
@@ -880,7 +896,7 @@ pub(super) async fn run_step(walk: &Walk<'_>, step: &PlanStep) -> StepEnd {
         sink.flush();
         if matches!(ended, Ok(Ended::Exited(Some(0)))) {
             let project = stack.project.clone();
-            env::update_record(shared, walk.pr, |record| record.stack = Some(project)).await;
+            env::note_stack(shared, walk.pr, project).await;
         }
         super::set_container(shared, walk.pr, walk.id, None);
         return step_end(ended, limit, sink.tail());
@@ -995,6 +1011,7 @@ async fn work_step(
         let marker = clusia_testrun::plan::work_marker(setup, Some(&tag), &env.inputs_hash);
         let config = shared.config.read().await.tests.clone();
         let name = names::run_name(&ctx.slug, walk.pr.number, shared.tests.seq());
+        let (cpus, memory_mb) = limits(exec, &docker, &config).await;
         let job = ContainerJob {
             name: name.clone(),
             image: tag,
@@ -1005,8 +1022,8 @@ async fn work_step(
             } else {
                 ContainerNet::None
             },
-            cpus: Some(config.cpus_for(cores())),
-            memory_mb: Some(config.memory_mb),
+            cpus: Some(cpus),
+            memory_mb: Some(memory_mb),
             labels: ctx.labels(LabelKind::Run),
         };
         super::set_container(shared, walk.pr, walk.id, Some(name));
@@ -1441,6 +1458,7 @@ async fn container_parts(
     let docker = env::docker_for(engine, &ctx.host);
     let config = shared.config.read().await.tests.clone();
     let name = names::run_name(&ctx.slug, pr.number, shared.tests.seq());
+    let (cpus, memory_mb) = limits(shared.test_exec.as_ref(), &docker, &config).await;
     let container_job = ContainerJob {
         name,
         image: image.clone(),
@@ -1450,8 +1468,8 @@ async fn container_parts(
             .chain(extra_env.iter().cloned())
             .collect(),
         net: job.network.clone(),
-        cpus: Some(config.cpus_for(cores())),
-        memory_mb: Some(config.memory_mb),
+        cpus: Some(cpus),
+        memory_mb: Some(memory_mb),
         labels: ctx.labels(LabelKind::Run),
     };
     let mut mounts = match job.side {

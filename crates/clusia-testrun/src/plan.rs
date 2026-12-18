@@ -386,6 +386,7 @@ fn plan_step(id: &str, title: &str, command: &str, place: StepPlace, network: bo
         hint: None,
         state: StepState::Missing,
         approved: false,
+        tail: None,
     }
 }
 
@@ -562,6 +563,7 @@ mod tests {
             hint: None,
             state: StepState::Missing,
             approved: false,
+            tail: None,
         }
     }
 

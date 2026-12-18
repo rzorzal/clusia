@@ -540,11 +540,13 @@ mod tests {
                     .map(|i| DayCount {
                         date: "2026-10-01".into(),
                         count: i % 5,
+                        ..Default::default()
                     })
                     .collect(),
                 published_this_week: 12,
                 published_total: 40,
                 avg_review_secs: None,
+                history: None,
             }),
             sync: Some(SyncStatus {
                 state: SyncState::Unauthorized,

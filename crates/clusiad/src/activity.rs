@@ -32,15 +32,20 @@ pub(crate) async fn read_off_thread(paths: &Paths) -> io::Result<(Vec<Activity>,
         .unwrap_or_else(|e| Err(io::Error::other(e)))
 }
 
+/// The heatmap and stats, with the user's reviews on GitHub once they have been fetched.
 pub(crate) async fn summary(shared: &Shared) -> Outcome {
     match read_off_thread(&shared.paths).await {
         Ok((activities, skipped)) => {
             if skipped > 0 {
                 tracing::debug!(skipped, "ignored unreadable activity lines");
             }
+            let history = crate::review_history::cached(shared).await;
             let now = now_unix();
             Outcome::Ok(Reply::Activity(clusia_analytics::summary(
                 &activities,
+                history
+                    .as_ref()
+                    .map(|h| (h.reviews.as_slice(), h.fetched_unix)),
                 now,
                 local_offset_secs(now),
             )))

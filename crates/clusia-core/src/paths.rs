@@ -251,6 +251,11 @@ impl Paths {
         self.root.join("activity.jsonl")
     }
 
+    /// The user's reviews on GitHub, kept between syncs for the heatmap.
+    pub fn review_history_file(&self) -> PathBuf {
+        self.root.join("review_history.json")
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

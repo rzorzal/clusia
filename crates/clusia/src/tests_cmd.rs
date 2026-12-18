@@ -222,7 +222,11 @@ pub(crate) fn plan_lines(plan: &SetupPlan) -> Vec<String> {
             lines.push(format!("{DETAIL}{}", line_of(hint)));
         }
         match &step.state {
-            StepState::Failed { message } => lines.push(format!("{DETAIL}{}", line_of(message))),
+            StepState::Failed { message } => {
+                lines.push(format!("{DETAIL}{}", line_of(message)));
+                let tail = step.tail.as_deref().map(tail_lines).unwrap_or_default();
+                lines.extend(tail.iter().map(|l| format!("{DETAIL}  {l}")));
+            }
             StepState::Skipped { why } => lines.push(format!("{DETAIL}{}", line_of(why))),
             _ => {}
         }
@@ -1338,6 +1342,7 @@ mod tests {
                 hint: None,
                 state: StepState::Missing,
                 approved: true,
+                tail: None,
             }],
             commands: vec![],
             commands_approved: true,
@@ -1369,6 +1374,38 @@ mod tests {
         let json = serde_json::to_value(&failed).unwrap();
         assert_eq!(json[0]["step"], "image");
         assert_eq!(json[0]["tail"][39], "line 60");
+    }
+
+    #[test]
+    fn the_plan_prints_the_output_kept_with_a_failure() {
+        let mut plan = image_plan();
+        plan.steps[0].state = StepState::Failed {
+            message: "It exited with code 1".into(),
+        };
+        plan.steps[0].tail = Some("step 1/4\n\u{1b}[31merror: no network\n\n".into());
+        let lines = plan_lines(&plan);
+        let at = lines
+            .iter()
+            .position(|l| l.ends_with("It exited with code 1"))
+            .unwrap();
+        assert_eq!(
+            &lines[at + 1..at + 3],
+            [
+                "             step 1/4",
+                "             \\u{1b}[31merror: no network"
+            ]
+        );
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            json["steps"][0]["tail"],
+            "step 1/4\n\u{1b}[31merror: no network\n\n"
+        );
+        // A step with no kept output has no `tail` in the JSON.
+        assert!(
+            serde_json::to_value(image_plan()).unwrap()["steps"][0]
+                .get("tail")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1439,6 +1476,7 @@ mod tests {
                 hint: None,
                 state: StepState::Missing,
                 approved: true,
+                tail: None,
             }],
             commands: vec![],
             commands_approved: true,
@@ -1495,6 +1533,7 @@ mod tests {
                     hint: None,
                     state: StepState::Missing,
                     approved: false,
+                    tail: None,
                 },
                 PlanStep {
                     id: "work:0".into(),
@@ -1507,6 +1546,7 @@ mod tests {
                         message: "exit 101".into(),
                     },
                     approved: true,
+                    tail: None,
                 },
                 PlanStep {
                     id: "image".into(),
@@ -1517,6 +1557,7 @@ mod tests {
                     hint: None,
                     state: StepState::Done,
                     approved: true,
+                    tail: None,
                 },
             ],
             commands: vec![
@@ -1582,6 +1623,7 @@ mod tests {
             hint: None,
             state,
             approved: false,
+            tail: None,
         };
         let plan = SetupPlan {
             recipe_hash: "ab".into(),

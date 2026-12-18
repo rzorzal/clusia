@@ -1068,6 +1068,9 @@ pub enum Event {
     },
     /// The Giphy key was set or removed (topic `config`).
     GiphyKeyChanged,
+    /// The user's review history from GitHub changed: `GetActivity` answers differently
+    /// (topic `prs`).
+    ActivityChanged,
     /// A macOS notification for the tray to post (topic `tray`).
     Notify {
         id: String,
@@ -2672,6 +2675,22 @@ mod tests {
                 published_this_week: 0,
                 published_total: 0,
                 avg_review_secs: None,
+                history: None,
+            }),
+            Reply::Activity(clusia_core::ActivitySummary {
+                heatmap: vec![clusia_core::DayCount {
+                    date: "2026-10-01".into(),
+                    count: 3,
+                    via_clusia: 2,
+                }],
+                history: Some(clusia_core::HistoryStats {
+                    this_week: 3,
+                    this_week_via_clusia: 2,
+                    total: 3,
+                    total_via_clusia: 2,
+                    fetched_unix: 7,
+                }),
+                ..Default::default()
             }),
         ] {
             round_trip(ServerMessage::Response {
@@ -3037,6 +3056,7 @@ mod tests {
             }],
         }));
         round_trip(Event::GiphyKeyChanged);
+        round_trip(Event::ActivityChanged);
     }
 
     #[test]

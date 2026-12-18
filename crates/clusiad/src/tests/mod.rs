@@ -178,8 +178,8 @@ pub(super) struct Entry {
     pub activity: Option<Activity>,
     /// Why the last activity failed, until the next one begins.
     pub failed: Option<String>,
-    /// Why each step failed in the last setup, by step id.
-    pub step_failures: BTreeMap<String, String>,
+    /// Why each step failed in the last setup and the end of its output, by step id.
+    pub step_failures: BTreeMap<String, (String, Option<String>)>,
     /// The recipe hash whose compose services were pulled and built this session.
     pub services_ready: Option<String>,
     /// The stack the `services` step built from `docker compose config`, by recipe hash.
@@ -523,7 +523,8 @@ pub(crate) async fn check_engine(shared: &Arc<Shared>, pr: Option<PrRef>) -> Out
         return reviews::invalid_state(STOPPING);
     }
     let exec = shared.test_exec.as_ref();
-    let engine = engine::detect(exec, &env::host(shared)).await;
+    let host = env::host(shared);
+    let engine = engine::detect(exec, &host).await;
     let health = sandbox::health(exec, &shared.sandbox_exec_program).await;
     if let Some(pr) = pr
         && active(shared, &pr).is_ok()
@@ -534,12 +535,43 @@ pub(crate) async fn check_engine(shared: &Arc<Shared>, pr: Option<PrRef>) -> Out
         tell(shared, &pr).await;
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let mut note = env::note_for(engine.as_ref(), &health);
+    if note.is_none()
+        && let Some(engine) = engine.as_ref().filter(|e| e.running)
+    {
+        let capacity = engine::capacity(exec, &env::docker_for(engine, &host)).await;
+        let config = shared.config.read().await.tests.clone();
+        note = capacity_note(engine.kind, &config, cores.max(1), capacity);
+    }
     Outcome::Ok(Reply::TestEngine(TestEngineInfo {
         sandbox_ok: health.is_ok(),
-        note: env::note_for(engine.as_ref(), &health),
+        note,
         engine,
         cores: cores.max(1),
     }))
+}
+
+/// Says so when the config asks for more CPUs or memory than the engine has: runs are held
+/// to the engine's.
+fn capacity_note(
+    kind: clusia_core::tests::EngineKind,
+    config: &clusia_core::config::Tests,
+    cores: u32,
+    capacity: Option<engine::Capacity>,
+) -> Option<String> {
+    let capacity = capacity?;
+    let asked = (config.cpus_for(cores), config.memory_mb);
+    (capacity.cap(asked.0, asked.1) != asked).then(|| {
+        format!(
+            "{} has {} and {:.1} GiB of memory, so test runs take at most that.",
+            clusia_testrun::container::engine_name(kind),
+            match capacity.cpus {
+                1 => "1 CPU".to_string(),
+                n => format!("{n} CPUs"),
+            },
+            f64::from(capacity.memory_mb) / 1024.0
+        )
+    })
 }
 
 /// The review of `pr` when it is open with a worktree.
@@ -988,17 +1020,21 @@ pub(super) fn forget_repo_facts(shared: &Shared, owner: &str, repo: &str) {
 /// The record stays (`forget` deletes it). Waits until the activity is gone, so the caller may
 /// take the review lock after.
 pub(crate) async fn stop_all(shared: &Shared, pr: &PrRef, why: Why) {
-    shared.tests.with(pr, |entry| {
+    let stopped_start = shared.tests.with(pr, |entry| {
         if let Some(activity) = &entry.activity {
             activity.fire(why);
         }
         if let Some(copilot) = &entry.copilot {
             copilot.fire(why);
         }
+        system::starting_run(entry)
     });
     let give_up = Instant::now() + STOP_WAIT;
     while !shared.tests.with(pr, |entry| entry.activity.is_none()) && Instant::now() < give_up {
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Some(id) = stopped_start {
+        system::closed_while_starting(shared, pr, id).await;
     }
     // The system may use the stack's network and services: it goes first.
     system::teardown(shared, pr, StopWhy::ReviewClosed).await;

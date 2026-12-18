@@ -79,6 +79,8 @@ cargo run --release -p clusia -- install
 
 <p align="center"><img src="docs/assets/sp1-m5b-review-light.png" alt="The Clúsia review screen: PR header, sections, a syntax-highlighted diff with a thread and a draft comment, and the draft panel" width="720"></p>
 
+**Your review activity.** Home's heatmap counts every review you submitted on GitHub over the last 6 months, wherever you wrote it: days with a review published with Clúsia are full green, days whose reviews were all done elsewhere a lighter green, and hovering a day reads like *Dec 12 · 3 reviews · 2 via Clúsia*. **Reviews this week** shows the total with Clúsia's share beneath, the line under the heatmap gives Clúsia's share over the 6 months, and **Average time to review** stays Clúsia's own (only Clúsia knows when you first opened a review). The history is one read-only GraphQL query (your `contributionsCollection`'s pull request reviews) made after a sync at most every 15 minutes, or every poll interval when that is longer, and kept in `review_history.json`; nothing is written to GitHub and no marker is added to your reviews. A review counts as *via Clúsia* when its URL matches one Clúsia published. Until the history arrives (first sync, offline or signed out) Home shows Clúsia's own reviews, as before. `clusia activity` prints the same split.
+
 <p align="center"><img src="docs/assets/sp1-m4-popover.png" alt="The Clúsia menu bar popover in light and dark mode: activity heatmap, counters, search, repository chips and paginated pull request lists" width="640"></p>
 
 ## Everyday commands

@@ -233,12 +233,14 @@ pub(super) fn plan_view(
     let modal = model.plan.as_ref()?;
     let mut steps = step_rows(plan, |id| modal.checked.contains(id));
     for (row, step) in steps.iter_mut().zip(&plan.steps) {
-        if let (StepState::Failed { message }, Some((kept, log))) =
-            (&step.state, model.failed_logs.get(&row.id))
-            && kept == message
-        {
-            row.log = Some(log.clone());
-        }
+        let StepState::Failed { message } = &step.state else {
+            continue;
+        };
+        // The output told while the step ran, else the one the daemon kept with the failure.
+        row.log = match model.failed_logs.get(&row.id) {
+            Some((kept, log)) if kept == message => Some(log.clone()),
+            _ => step.tail.as_deref().map(super::failed_log),
+        };
     }
     let commands = command_rows(plan);
     let system = system_section(plan).map(|mut section| {
@@ -1444,6 +1446,7 @@ mod tests {
             hint: None,
             state,
             approved: false,
+            tail: None,
         }
     }
 
@@ -1840,6 +1843,24 @@ mod tests {
                 .is_empty(),
             "a step that is no longer failed keeps no log"
         );
+    }
+
+    #[test]
+    fn a_window_opened_after_the_failure_shows_the_kept_output() {
+        let (mut app, pr) = tests_app();
+        let mut steps = base_steps();
+        steps[0].state = failed_state();
+        steps[0].tail = Some("Updating crates.io index\nerror: no network\n\n".into());
+        let view = needs_setup(&app, &pr, "h1", steps);
+        testing::open_tests(&mut app, &pr, view);
+        open_modal(&mut app, &pr);
+        assert!(testing::shows(&mut app, "error: no network"));
+        // A step that did not fail draws no output, even with one.
+        let mut steps = base_steps();
+        steps[0].tail = Some("stale output".into());
+        let view = needs_setup(&app, &pr, "h1", steps);
+        testing::open_tests(&mut app, &pr, view);
+        assert!(!testing::shows(&mut app, "stale output"));
     }
 
     #[test]

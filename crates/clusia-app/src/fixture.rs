@@ -46,8 +46,8 @@ use clusia_core::tests::{
 use clusia_core::time::civil_from_days;
 use clusia_core::{
     ActivitySummary, Anchor, ChecksSummary, Config, DayCount, Draft, DraftItem, DraftKind,
-    FileDiff, IssueComment, ItemStatus, Origin, PrConversation, PrDetail, PrRef, PrSummary, Review,
-    ReviewInfo, ReviewState, ReviewThread, Role, Side, ThreadPost,
+    FileDiff, HistoryStats, IssueComment, ItemStatus, Origin, PrConversation, PrDetail, PrRef,
+    PrSummary, Review, ReviewInfo, ReviewState, ReviewThread, Role, Side, ThreadPost,
 };
 use clusia_protocol::{
     AgentLogEntry, AuthInfo, CallsIndexState, CheckState, CheckStatus, CodeLine, DiagramCode,
@@ -157,6 +157,7 @@ pub fn demo(now: i64) -> Snapshot {
             published_this_week: 12,
             published_total: 140,
             avg_review_secs: Some(45 * 60),
+            history: Some(history_of(&heat(now), now)),
         }),
         sync: Some(SyncStatus {
             state: SyncState::Online,
@@ -902,6 +903,7 @@ fn demo_setup_steps(state: StepState, approved: bool) -> Vec<PlanStep> {
             hint: hint.map(String::from),
             state: state.clone(),
             approved,
+            tail: None,
         };
     vec![
         step(
@@ -1148,6 +1150,7 @@ fn demo_system_plan(approved: bool) -> SystemPlan {
             hint: None,
             state: StepState::Done,
             approved: true,
+            tail: None,
         }],
         start: SYSTEM_START.into(),
         health: Some("GET /health on api, every 1 s, 60 s at most".into()),
@@ -3321,7 +3324,8 @@ fn rfc3339(unix: i64) -> String {
     )
 }
 
-/// 182 days ending today: busy weekdays, quiet weekends.
+/// 182 days ending today: busy weekdays, quiet weekends. Clúsia arrives over time: in the first
+/// months most days' reviews were done elsewhere, lately most were published with it.
 fn heat(now: i64) -> Vec<DayCount> {
     let today = now.div_euclid(86_400);
     (0..182)
@@ -3334,12 +3338,40 @@ fn heat(now: i64) -> Vec<DayCount> {
             } else {
                 (day * 7919).rem_euclid(5) as u32
             };
+            let elsewhere_only = if i < 80 {
+                (day * 31).rem_euclid(4) != 0
+            } else {
+                (day * 31).rem_euclid(3) == 0
+            };
+            let via_clusia = if elsewhere_only || count == 0 {
+                0
+            } else {
+                count.saturating_sub((day * 13).rem_euclid(2) as u32).max(1)
+            };
             DayCount {
                 date: format!("{y:04}-{m:02}-{d:02}"),
                 count,
+                via_clusia,
             }
         })
         .collect()
+}
+
+/// The totals GitHub's history gives for `days`, as the daemon sums them.
+fn history_of(days: &[DayCount], now: i64) -> HistoryStats {
+    let sum = |days: &[DayCount]| {
+        days.iter()
+            .fold((0, 0), |(n, c), d| (n + d.count, c + d.via_clusia))
+    };
+    let (this_week, this_week_via_clusia) = sum(&days[days.len().saturating_sub(7)..]);
+    let (total, total_via_clusia) = sum(days);
+    HistoryStats {
+        this_week,
+        this_week_via_clusia,
+        total,
+        total_via_clusia,
+        fetched_unix: now - 60,
+    }
 }
 
 // ---- the 3D keyword view
@@ -4907,6 +4939,7 @@ pub fn demo_cockpit(now: i64, state: DemoCockpit) -> CockpitView {
             hint: None,
             state: StepState::Missing,
             approved: false,
+            tail: None,
         };
         view.main.phase = MainPhase::NeedsSetup;
         view.main.first_build = true;

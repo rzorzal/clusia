@@ -1165,11 +1165,13 @@ async fn services_up(start: &Start, accepted: &Accepted, project: &str) -> Step<
         Ok(Ended::Exited(Some(0))) => {
             let project = stack.project.clone();
             if start
-                .update_record(|record| record.stack = Some(project))
+                .update_record(|record| record.stack = Some(project.clone()))
                 .await
             {
                 Step::Done(())
             } else {
+                // The stack stays named, or goes down with a forgotten review.
+                env::note_stack(shared, &start.pr, project).await;
                 Step::Stopped
             }
         }
@@ -1265,6 +1267,7 @@ async fn run_start(
     let record = env::load(&shared, &pr);
     let network = record.system.network;
     let config = shared.config.read().await.tests.clone();
+    let (cpus, memory_mb) = work::limits(shared.test_exec.as_ref(), &start.docker, &config).await;
     let mut env_list =
         clusia_testrun::docker::job_env(&usable.env.signals.ecosystems, &usable.recipe.tests.env);
     for (key, value) in &accepted.spec.env {
@@ -1292,8 +1295,8 @@ async fn run_start(
         env: env_list,
         ports: accepted.spec.ports.iter().map(|p| p.port).collect(),
         network,
-        cpus: Some(config.cpus_for(work::cores())),
-        memory_mb: Some(config.memory_mb),
+        cpus: Some(cpus),
+        memory_mb: Some(memory_mb),
         labels: labels.clone(),
     };
     let mounts: RunMounts = work::mounts(&usable.ctx, &usable.env);
@@ -1868,6 +1871,37 @@ pub(super) async fn teardown(shared: &Shared, pr: &PrRef, why: StopWhy) {
         run.tearing = false;
     });
     tell_system(shared, pr).await;
+}
+
+/// The run whose start or restart the review's activity is, if it is one.
+pub(super) fn starting_run(entry: &super::Entry) -> Option<u64> {
+    entry
+        .activity
+        .as_ref()
+        .filter(|a| a.doing == Doing::System)
+        .and(entry.system.as_ref())
+        .filter(|run| run.state.is_live())
+        .map(|run| run.id)
+}
+
+/// Run `id`, whose start a closing review stopped, ended `Stopped` as if by the reviewer: it
+/// says the review closed.
+pub(super) async fn closed_while_starting(shared: &Shared, pr: &PrRef, id: u64) {
+    let renamed = with_run(shared, pr, id, |run| {
+        let by_reviewer = run.state
+            == SystemState::Stopped {
+                why: StopWhy::Reviewer,
+            };
+        if by_reviewer {
+            run.state = SystemState::Stopped {
+                why: StopWhy::ReviewClosed,
+            };
+        }
+        by_reviewer
+    });
+    if renamed == Some(true) {
+        tell_system(shared, pr).await;
+    }
 }
 
 /// `StopSystem`: the view at once, `Stopping`, and the teardown in the background.
@@ -3013,7 +3047,7 @@ mod tests {
                 why: StopWhy::Reviewer
             }
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        quiet(&lab).await;
         assert_eq!(
             docker_calls(&lab, "create").len(),
             2,
@@ -3054,7 +3088,7 @@ mod tests {
                 },
                 "{stopped}"
             );
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            quiet(&lab).await;
             assert_eq!(
                 docker_calls(&lab, "create").len(),
                 2,
@@ -3380,7 +3414,7 @@ mod tests {
         }
         assert!(!lab.shared.paths.tests_file(&pr(7)).exists());
         drop(config);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        quiet(&lab).await;
         assert!(
             !lab.shared.paths.tests_file(&pr(7)).exists(),
             "the forgotten review's record came back"
@@ -3447,6 +3481,24 @@ mod tests {
             assert_eq!(v.state, SystemState::Stopped { why }, "{why:?}");
             assert!(idle(&lab.shared, 7), "{why:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_starting_system_of_a_review_left_says_the_review_closed() {
+        let (lab, _api) = system_lab_with(vec![], |x| {
+            x.on("docker", &["create"], FakeReply::hang());
+        })
+        .await;
+        start(&lab, false).await;
+        crate::tests::stop_all(&lab.shared, &pr(7), crate::turns::Why::User).await;
+        let v = system_of(system(&lab.shared, &pr(7)).await);
+        assert_eq!(
+            v.state,
+            SystemState::Stopped {
+                why: StopWhy::ReviewClosed
+            }
+        );
+        assert!(idle(&lab.shared, 7));
     }
 
     #[tokio::test]

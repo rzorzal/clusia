@@ -21,6 +21,7 @@ fn step(id: &str, place: StepPlace, state: StepState) -> PlanStep {
         hint: None,
         state,
         approved: false,
+        tail: None,
     }
 }
 
