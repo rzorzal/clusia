@@ -3043,7 +3043,7 @@ mod tests {
                 why: StopWhy::Reviewer
             }
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        quiet(&lab).await;
         assert_eq!(
             docker_calls(&lab, "create").len(),
             2,
@@ -3084,7 +3084,7 @@ mod tests {
                 },
                 "{stopped}"
             );
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            quiet(&lab).await;
             assert_eq!(
                 docker_calls(&lab, "create").len(),
                 2,
@@ -3410,7 +3410,7 @@ mod tests {
         }
         assert!(!lab.shared.paths.tests_file(&pr(7)).exists());
         drop(config);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        quiet(&lab).await;
         assert!(
             !lab.shared.paths.tests_file(&pr(7)).exists(),
             "the forgotten review's record came back"
