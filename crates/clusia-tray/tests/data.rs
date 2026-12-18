@@ -124,6 +124,7 @@ fn reply(cmd: &Command, fail: &[&str]) -> Outcome {
             published_this_week: 2,
             published_total: 9,
             avg_review_secs: None,
+            history: None,
         }),
         Command::GetSyncStatus | Command::SyncNow => Reply::Sync(online()),
         Command::SetConfigValue { value, .. } if value == "bogus" => {
