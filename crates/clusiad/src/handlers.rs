@@ -309,7 +309,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
             crate::tests::run_cases(shared, &pr, scope, seen).await
         }
         Command::GetCockpit { pr } => crate::tests::cockpit(shared, &pr).await,
-        Command::GetSystem { pr } => crate::tests::system(shared, &pr).await,
+        Command::GetSystem { pr, side } => crate::tests::system(shared, &pr, side).await,
         Command::StartSystem {
             pr,
             side,
@@ -369,6 +369,12 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         Command::WriteBench { pr, function, ask } => {
             crate::tests::write_bench(shared, &pr, &function, ask).await
         }
+        Command::SaveLoad { pr, load, input } => {
+            crate::tests::save_load(shared, &pr, &load, input).await
+        }
+        Command::ResetLoad { pr, load } => crate::tests::reset_load(shared, &pr, &load).await,
+        Command::RemoveLoad { pr, load } => crate::tests::remove_load(shared, &pr, &load).await,
+        Command::WriteLoads { pr, ask } => crate::tests::write_loads(shared, &pr, ask).await,
         Command::AskCopilot { pr, item, ask } => {
             crate::tests::ask_copilot(shared, &pr, item, ask).await
         }

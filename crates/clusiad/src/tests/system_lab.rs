@@ -362,7 +362,7 @@ pub(super) async fn until_state_n(
 ) -> SystemView {
     let mut last = None;
     for _ in 0..400 {
-        let view = system_view(&lab.shared, &pr(n)).await;
+        let view = system_view(&lab.shared, &pr(n), RunSide::Pr).await;
         if pred(&view) {
             return view;
         }
@@ -432,6 +432,7 @@ pub(super) fn store_live_system(lab: &Lab, n: u64, ports: &[u16]) {
     let names = system_names(&repo_slug("acme", "widgets"), n, RunSide::Pr, None);
     let mut run = SystemRun::new(
         u64::from(lab.shared.tests.seq()),
+        RunSide::Pr,
         names,
         "h1".into(),
         "x".into(),
@@ -888,7 +889,7 @@ pub(super) fn compose_verbs(lab: &Lab) -> Vec<String> {
 /// `until_state` for a wait of several real seconds (a health timeout).
 pub(super) async fn until_state_slow(lab: &Lab, pred: impl Fn(&SystemView) -> bool) -> SystemView {
     for _ in 0..40 {
-        let view = system_view(&lab.shared, &pr(7)).await;
+        let view = system_view(&lab.shared, &pr(7), RunSide::Pr).await;
         if pred(&view) {
             return view;
         }

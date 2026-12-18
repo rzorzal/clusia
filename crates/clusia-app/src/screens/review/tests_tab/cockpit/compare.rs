@@ -217,7 +217,7 @@ fn unit_of(metric: Metric, median: u64) -> (f64, usize) {
     match metric {
         Metric::Duration if median < 1000 => (1.0, 0),
         Metric::Duration => (1000.0, 1),
-        Metric::P50 | Metric::P95 => match median {
+        Metric::P50 | Metric::P95 | Metric::P99 => match median {
             0..1_000 => (1.0, 0),
             1_000..999_950 => (1e3, 1),
             999_950..999_950_000 => (1e6, 1),
@@ -227,6 +227,9 @@ fn unit_of(metric: Metric, median: u64) -> (f64, usize) {
             let (per, decimals, _) = calls_tier(median);
             (per, decimals)
         }
+        Metric::RequestsPerSec if median < 99_950 => (1000.0, 1),
+        Metric::RequestsPerSec => (1000.0, 0),
+        Metric::ErrorRate => (100.0, 2),
         Metric::PeakMemory => (1024.0, 1),
         Metric::AvgCpu => (10.0, 0),
     }

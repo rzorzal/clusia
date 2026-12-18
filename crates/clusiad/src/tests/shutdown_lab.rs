@@ -464,7 +464,7 @@ async fn a_daemon_restart_leaves_no_system_and_says_so() {
     };
     save_tests(&lab.shared.paths, &pr(7), &record).unwrap();
 
-    let view = system_of(system(&lab.shared, &pr(7)).await);
+    let view = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
     assert_eq!(
         view.state,
         SystemState::Stopped {
@@ -614,7 +614,7 @@ async fn a_teardown_returns_with_the_log_files_complete() {
     })
     .await;
 
-    system::teardown(&lab.shared, &pr(7), StopWhy::Reviewer).await;
+    system::teardown(&lab.shared, &pr(7), RunSide::Pr, StopWhy::Reviewer).await;
 
     let log = lab.shared.paths.system_logs_for(&pr(7)).join("start.log");
     assert_eq!(std::fs::read_to_string(log).unwrap(), "ready on 8080\n");

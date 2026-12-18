@@ -209,6 +209,24 @@ pub enum Command {
         /// Print the suggested comment of a scenario.
         #[arg(long, value_name = "SLUG")]
         as_comment: Option<String>,
+        /// List the load tests with their status and last comparison.
+        #[arg(long)]
+        loads: bool,
+        /// Ask the agent to write load tests for the changed endpoints (one turn of the agent).
+        #[arg(long)]
+        write_loads: bool,
+        /// With --write-loads: the load test of this endpoint only, e.g. `POST /oauth/token`.
+        #[arg(long, requires = "write_loads", value_name = "ID")]
+        endpoint: Option<String>,
+        /// Send one load test to the running system and stream the rounds; with --on-main,
+        /// alternated with main's running system, then the verdict (0 done, 1 failed or worse
+        /// than main, 124 timed out, 130 stopped).
+        #[arg(
+            long,
+            value_name = "SLUG",
+            conflicts_with_all = ["run_scenarios", "bench"]
+        )]
+        run_load: Option<String>,
     },
     /// The system of a review: start the pull request's code in a container, see it, call it
     /// and stop it.
@@ -330,20 +348,43 @@ pub enum SystemCommand {
     /// until `clusia system stop`, the review closes or the daemon stops.
     Start {
         pr: String,
-        /// Approve the setup, the system and its test commands without asking.
+        /// Approve the setup, the system and its test commands without asking; with --main,
+        /// main's plan.
         #[arg(long)]
         yes: bool,
+        /// Main's system: the pull request's [system] run from main's worktree, after main is
+        /// prepared with its own approval.
+        #[arg(long)]
+        main: bool,
     },
     /// Stop the system and wait until it is down.
-    Stop { pr: String },
+    Stop {
+        pr: String,
+        /// Main's system.
+        #[arg(long)]
+        main: bool,
+    },
     /// Stop the system and start it again; the plan is not asked again.
-    Restart { pr: String },
+    Restart {
+        pr: String,
+        /// Main's system.
+        #[arg(long)]
+        main: bool,
+    },
     /// The state, ports, services, network, start command and endpoints of the system. The
     /// exit code is 0 only while it runs.
-    Status { pr: String },
+    Status {
+        pr: String,
+        /// Main's system.
+        #[arg(long)]
+        main: bool,
+    },
     /// Print the last lines of every process's log, or of one.
     Logs {
         pr: String,
+        /// Main's system.
+        #[arg(long)]
+        main: bool,
         /// Only this process: `start` or `service:<name>`.
         #[arg(long, value_name = "ID")]
         process: Option<String>,
@@ -356,7 +397,13 @@ pub enum SystemCommand {
         follow: bool,
     },
     /// Send one endpoint to the running system, by the number `status` prints or by its id.
-    Send { pr: String, endpoint: String },
+    Send {
+        pr: String,
+        endpoint: String,
+        /// Send it to main's system.
+        #[arg(long)]
+        main: bool,
+    },
     /// Allow or refuse the system outbound network for this review; a running system restarts.
     Network {
         pr: String,

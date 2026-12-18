@@ -63,6 +63,11 @@ pub fn compose_project(slug: &str, number: u64) -> String {
     format!("clusia-{slug}-{number}")
 }
 
+/// The compose project of main's system, apart from the pull request's stack.
+pub fn main_compose_project(slug: &str, number: u64) -> String {
+    format!("{}-main", compose_project(slug, number))
+}
+
 pub fn run_name(slug: &str, number: u64, seq: u32) -> String {
     format!("clusia-run-{slug}-{number}-{seq}")
 }

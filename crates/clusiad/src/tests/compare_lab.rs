@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use clusia_core::Paths;
 use clusia_core::cockpit::{
     COCKPIT_CHANGED, CockpitScope, CockpitView, CompareOutcome, DeltaLabel, ErrorLine, Freshness,
-    ItemKind, ItemRef, LOAD_LATER, MAIN_FIRST, Metric, NO_SCENARIOS, NOT_APPROVED, RoundEnd,
-    RoundResult, RunSide, Sample, ScenarioApproval, ScenarioInput, StoredBench, Verdict,
+    ItemKind, ItemRef, MAIN_FIRST, Metric, NO_SCENARIOS, NOT_APPROVED, RoundEnd, RoundResult,
+    RunSide, Sample, ScenarioApproval, ScenarioInput, StoredBench, Verdict,
 };
 use clusia_core::functions::{FunctionLang, function_slug};
 use clusia_core::tests::RunnerKind;
@@ -316,7 +316,7 @@ async fn run_cockpit_refuses_in_order() {
     };
     assert_eq!(
         refused(run_cockpit(&lab.shared, &p, load, false, "x".into()).await),
-        LOAD_LATER
+        "No load test get-token in acme/widgets#7"
     );
     assert_eq!(
         bad(run_cockpit(&lab.shared, &p, one("Bad Slug"), false, "x".into()).await),

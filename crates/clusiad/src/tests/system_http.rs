@@ -8,8 +8,8 @@ use clusia_core::PrRef;
 use clusia_core::cockpit::RunSide;
 use clusia_core::printable::{is_invisible, printable};
 use clusia_core::system::{
-    HEALTH_REQUEST_SECS, MAIN_SYSTEM_LATER, RESERVED_HEADERS, SEND_BODY_MAX, SEND_CONNECT_SECS,
-    SEND_GUARD, SEND_HEADER_TEXT_MAX, SEND_HEADERS_MAX, SEND_TIMEOUT_TEXT, SendRequest, SendResult,
+    HEALTH_REQUEST_SECS, RESERVED_HEADERS, SEND_BODY_MAX, SEND_CONNECT_SECS, SEND_GUARD,
+    SEND_HEADER_TEXT_MAX, SEND_HEADERS_MAX, SEND_TIMEOUT_TEXT, SendRequest, SendResult,
 };
 
 use super::system::mapped_host_ports;
@@ -45,8 +45,8 @@ fn plain_target(target: &str) -> bool {
 }
 
 /// The URL of `target` on `port`, when `port` is a mapped host port of this review's live
-/// system. `target` may come from agent text, so it is checked before it is parsed and the
-/// parsed URL is checked again.
+/// system on `side`. `target` may come from agent text, so it is checked before it is parsed and
+/// the parsed URL is checked again.
 pub(super) fn guard(
     shared: &Shared,
     pr: &PrRef,
@@ -54,9 +54,6 @@ pub(super) fn guard(
     port: u16,
     target: &str,
 ) -> Result<reqwest::Url, String> {
-    if side == RunSide::Main {
-        return Err(MAIN_SYSTEM_LATER.to_string());
-    }
     if !plain_target(target) {
         return Err(SEND_GUARD.to_string());
     }
@@ -66,10 +63,31 @@ pub(super) fn guard(
         && url.port() == Some(port)
         && url.username().is_empty()
         && url.password().is_none();
-    if !loopback || !mapped_host_ports(shared, pr).contains(&port) {
+    if !loopback || !mapped_host_ports(shared, pr, side).contains(&port) {
         return Err(SEND_GUARD.to_string());
     }
     Ok(url)
+}
+
+/// A URL `guard` let through: the only thing the load generator sends to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Guarded(reqwest::Url);
+
+impl Guarded {
+    pub(super) fn url(&self) -> &reqwest::Url {
+        &self.0
+    }
+}
+
+/// `guard`, kept as a `Guarded`.
+pub(super) fn guarded(
+    shared: &Shared,
+    pr: &PrRef,
+    side: RunSide,
+    port: u16,
+    target: &str,
+) -> Result<Guarded, String> {
+    guard(shared, pr, side, port, target).map(Guarded)
 }
 
 /// Sends `request` to this review's system and answers what came back; every failure is a
@@ -77,6 +95,7 @@ pub(super) fn guard(
 pub(super) async fn send(
     shared: &Shared,
     pr: &PrRef,
+    side: RunSide,
     endpoint: &str,
     request: SendRequest,
 ) -> SendResult {
@@ -94,7 +113,7 @@ pub(super) async fn send(
         error: None,
         at: now_unix(),
     };
-    let url = match guard(shared, pr, RunSide::Pr, request.port, &request.target) {
+    let url = match guard(shared, pr, side, request.port, &request.target) {
         Ok(url) => url,
         Err(refusal) => {
             result.error = Some(refusal);
@@ -204,11 +223,12 @@ fn error_chain(e: &reqwest::Error) -> String {
 pub(super) async fn check(
     shared: &Shared,
     pr: &PrRef,
+    side: RunSide,
     host_port: u16,
     path: &str,
 ) -> (bool, String) {
     let no_answer = || (false, "no answer".to_string());
-    let Ok(url) = guard(shared, pr, RunSide::Pr, host_port, path) else {
+    let Ok(url) = guard(shared, pr, side, host_port, path) else {
         return no_answer();
     };
     let sent = client()
@@ -311,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             guard(&lab.shared, &pr(7), RunSide::Main, port, "/").unwrap_err(),
-            MAIN_SYSTEM_LATER
+            SEND_GUARD
         );
         stop_live_system(&lab, 7);
         assert_eq!(
@@ -361,7 +381,7 @@ mod tests {
             .mount(&api)
             .await;
         // A 3xx is shown as it is, never followed; 200 to 399 counts as healthy.
-        let (healthy, text) = check(&lab.shared, &pr(7), port, "/redirect").await;
+        let (healthy, text) = check(&lab.shared, &pr(7), RunSide::Pr, port, "/redirect").await;
         assert!(healthy);
         assert_eq!(text, "302");
         assert_eq!(other.received_requests().await.unwrap().len(), 0);
@@ -383,21 +403,21 @@ mod tests {
             .mount(&api)
             .await;
         assert_eq!(
-            check(&lab.shared, &pr(7), port, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port, "/health").await,
             (true, "200".to_string())
         );
         assert_eq!(
-            check(&lab.shared, &pr(7), port, "/down").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port, "/down").await,
             (false, "503".to_string())
         );
         // Nothing listens on the port: refused.
         assert_eq!(
-            check(&lab.shared, &pr(7), closed, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, closed, "/health").await,
             (false, "no answer".to_string())
         );
         // A port that is not mapped is never asked.
         assert_eq!(
-            check(&lab.shared, &pr(7), port + 1, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port + 1, "/health").await,
             (false, "no answer".to_string())
         );
     }

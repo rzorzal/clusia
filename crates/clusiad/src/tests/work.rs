@@ -1160,7 +1160,18 @@ pub(super) async fn compose_stack(walk: &Walk<'_>, docker: &Docker) -> Result<St
         return Err("The recipe names no services".into());
     };
     compose_text(&ctx.worktree, &services.compose)?;
-    let project = names::compose_project(&ctx.slug, walk.pr.number);
+    // Over main's worktree the stack is main's system's own project.
+    let (project, override_file) = if walk.main {
+        (
+            names::main_compose_project(&ctx.slug, walk.pr.number),
+            env::main_override_file(shared, walk.pr),
+        )
+    } else {
+        (
+            names::compose_project(&ctx.slug, walk.pr.number),
+            env::override_file(shared, walk.pr),
+        )
+    };
     let merged = container::compose_config(
         shared.test_exec.as_ref(),
         docker,
@@ -1179,7 +1190,7 @@ pub(super) async fn compose_stack(walk: &Walk<'_>, docker: &Docker) -> Result<St
         project,
         worktree: ctx.worktree.clone(),
         compose_file: services.compose.clone(),
-        override_file: env::override_file(shared, walk.pr),
+        override_file,
         override_text,
         services: services.names.clone(),
     };

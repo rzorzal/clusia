@@ -631,11 +631,11 @@ pub(super) async fn refresh_shipped(shared: &Shared, ctx: &Ctx) -> Option<String
 pub(super) fn live_names(shared: &Shared) -> Vec<String> {
     let mut names = shared.tests.containers();
     for (pr, _) in super::recorded(shared) {
-        if let Some(stack) = load(shared, &pr).stack {
-            names.push(stack);
-        }
+        let record = load(shared, &pr);
+        names.extend(record.stack);
+        names.extend(record.main_stack);
     }
-    for (_, system, _) in super::system::live_systems(shared) {
+    for (_, _, system, _) in super::system::live_systems(shared) {
         names.extend(clusia_testrun::system::live_names(&system));
     }
     names
@@ -656,6 +656,23 @@ pub(super) async fn take_stack_down(shared: &Shared, pr: &PrRef) {
             rewrite_record(shared, pr, |record| record.stack = None).await;
         }
         Err(e) => tracing::warn!(error = %e, pr = %pr, "cannot take the compose stack down"),
+    }
+}
+
+/// Takes down the compose project of main's system the record of `pr` names.
+pub(super) async fn take_main_stack_down(shared: &Shared, pr: &PrRef) {
+    let Some(project) = load(shared, pr).main_stack else {
+        return;
+    };
+    let Some(docker) = docker_now(shared).await else {
+        tracing::warn!(pr = %pr, "no running engine to take main's stack down");
+        return;
+    };
+    match container::stack_down(shared.test_exec.as_ref(), &docker, &project).await {
+        Ok(()) => {
+            rewrite_record(shared, pr, |record| record.main_stack = None).await;
+        }
+        Err(e) => tracing::warn!(error = %e, pr = %pr, "cannot take main's stack down"),
     }
 }
 
@@ -683,6 +700,17 @@ pub(super) fn take_down_later(shared: &Shared, project: String) {
 /// shutdown takes it down. When the review was forgotten meanwhile, it goes down now.
 pub(super) async fn note_stack(shared: &Shared, pr: &PrRef, project: String) {
     let noted = update_record(shared, pr, |record| record.stack = Some(project.clone())).await;
+    if !noted {
+        take_down_later(shared, project);
+    }
+}
+
+/// `note_stack` for the compose project of main's system.
+pub(super) async fn note_main_stack(shared: &Shared, pr: &PrRef, project: String) {
+    let noted = update_record(shared, pr, |record| {
+        record.main_stack = Some(project.clone())
+    })
+    .await;
     if !noted {
         take_down_later(shared, project);
     }
@@ -778,6 +806,11 @@ fn named(shared: &Shared, pr: &PrRef, suffix: &str) -> PathBuf {
 /// The compose override of `pr`, outside every folder a run may write.
 pub(super) fn override_file(shared: &Shared, pr: &PrRef) -> PathBuf {
     named(shared, pr, "-compose.yml")
+}
+
+/// The compose override of main's system, apart from the pull request's.
+pub(super) fn main_override_file(shared: &Shared, pr: &PrRef) -> PathBuf {
+    named(shared, pr, "-main-compose.yml")
 }
 
 /// The image build context of `pr`, outside every folder a run may write.

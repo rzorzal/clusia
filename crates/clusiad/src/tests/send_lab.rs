@@ -7,8 +7,8 @@ use std::time::Duration;
 use clusia_core::PrRef;
 use clusia_core::cockpit::RunSide;
 use clusia_core::system::{
-    Endpoint, HttpMethod, MAIN_SYSTEM_LATER, NOT_UP, PortView, SEND_BODY_MAX, SEND_GUARD,
-    SEND_TIMEOUT_TEXT, SendRequest, StoredEndpoints, SystemState,
+    Endpoint, HttpMethod, NOT_UP, PortView, SEND_BODY_MAX, SEND_GUARD, SEND_TIMEOUT_TEXT,
+    SendRequest, StoredEndpoints, SystemState,
 };
 use clusia_protocol::{ErrorCode, Event, Outcome, Reply};
 use clusia_testrun::names::repo_slug;
@@ -51,6 +51,7 @@ pub(super) fn install_pr(
     );
     let mut run = SystemRun::new(
         u64::from(lab.shared.tests.seq()),
+        RunSide::Pr,
         names,
         "h1".into(),
         "recipe-hash".into(),
@@ -232,7 +233,7 @@ async fn send_reaches_only_the_mapped_port() {
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 
     // The result is the endpoint's `last`, and `SystemChanged` carried it.
-    let view = system_of(system(&lab.shared, &pr(7)).await);
+    let view = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
     let listed = view
         .endpoints
         .list
@@ -276,7 +277,7 @@ async fn the_guard_refuses_every_port_and_target_that_leaves_the_mapped_one() {
     assert!(system_http::guard(&lab.shared, &pr(7), RunSide::Pr, host, "/ok?a=b").is_ok());
     assert_eq!(
         system_http::guard(&lab.shared, &pr(7), RunSide::Main, host, "/ok").unwrap_err(),
-        MAIN_SYSTEM_LATER
+        SEND_GUARD
     );
     // Another review's system does not open this review's guard.
     assert!(system_http::guard(&lab.shared, &pr(8), RunSide::Pr, host, "/ok").is_err());
@@ -285,6 +286,7 @@ async fn the_guard_refuses_every_port_and_target_that_leaves_the_mapped_one() {
     let result = system_http::send(
         &lab.shared,
         &pr(7),
+        RunSide::Pr,
         "GET /x",
         request(server.address().port(), "/x"),
     )
@@ -311,6 +313,7 @@ async fn send_follows_no_redirect() {
     let result = system_http::send(
         &lab.shared,
         &pr(7),
+        RunSide::Pr,
         "GET /go",
         request(first.address().port(), "/go"),
     )
@@ -387,7 +390,7 @@ async fn send_refuses_when_the_system_is_down() {
         refused(send_endpoint(&unmapped.shared, &pr(7), RunSide::Pr, "GET /health".into()).await),
         NOT_UP
     );
-    // Main, and an id nobody listed, refuse before any state is read.
+    // Main's system is not up; an id nobody listed refuses before any state is read.
     assert_eq!(
         refused(
             send_endpoint(
@@ -398,7 +401,7 @@ async fn send_refuses_when_the_system_is_down() {
             )
             .await
         ),
-        MAIN_SYSTEM_LATER
+        NOT_UP
     );
     assert_eq!(
         bad(send_endpoint(&unmapped.shared, &pr(7), RunSide::Pr, "GET /nope".into()).await),
@@ -459,7 +462,7 @@ async fn a_reserved_header_never_reaches_the_wire() {
     .map(|n| (n.to_string(), "evil.example".to_string()))
     .chain([("x-a".to_string(), "1".to_string())])
     .collect();
-    let result = system_http::send(&lab.shared, &pr(7), "GET /x", req).await;
+    let result = system_http::send(&lab.shared, &pr(7), RunSide::Pr, "GET /x", req).await;
     assert_eq!(result.status, Some(200));
     let seen = &mock.received_requests().await.unwrap()[0];
     assert_eq!(
@@ -494,7 +497,14 @@ async fn a_response_is_bounded_and_cleaned() {
     let host = mock.address().port();
     let (lab, _) = running_on(host);
 
-    let big = system_http::send(&lab.shared, &pr(7), "GET /big", request(host, "/big")).await;
+    let big = system_http::send(
+        &lab.shared,
+        &pr(7),
+        RunSide::Pr,
+        "GET /big",
+        request(host, "/big"),
+    )
+    .await;
     assert!(big.truncated);
     assert_eq!(
         (big.body_bytes, big.body.len()),
@@ -503,7 +513,14 @@ async fn a_response_is_bounded_and_cleaned() {
     assert_eq!(big.headers.len(), 50, "at most 50 headers");
     assert!(big.took_ms < 5_000);
 
-    let dirty = system_http::send(&lab.shared, &pr(7), "GET /dirty", request(host, "/dirty")).await;
+    let dirty = system_http::send(
+        &lab.shared,
+        &pr(7),
+        RunSide::Pr,
+        "GET /dirty",
+        request(host, "/dirty"),
+    )
+    .await;
     assert!(!dirty.truncated);
     assert_eq!(dirty.body, "ok[31m red\n\ttab evil \u{fffd}");
     let long = dirty.headers.iter().find(|(k, _)| k == "x-long").unwrap();
@@ -517,8 +534,14 @@ async fn a_refused_connection_and_a_silent_one_are_results_not_failures() {
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     let (lab, _) = running_on(port);
-    let refused_result =
-        system_http::send(&lab.shared, &pr(7), "GET /x", request(port, "/x")).await;
+    let refused_result = system_http::send(
+        &lab.shared,
+        &pr(7),
+        RunSide::Pr,
+        "GET /x",
+        request(port, "/x"),
+    )
+    .await;
     assert_eq!(refused_result.status, None);
     assert!(
         refused_result
@@ -547,7 +570,14 @@ async fn a_silent_server_times_out() {
     lab.shared
         .tests
         .set_send_timeout(Duration::from_millis(200));
-    let result = system_http::send(&lab.shared, &pr(7), "GET /x", request(port, "/x")).await;
+    let result = system_http::send(
+        &lab.shared,
+        &pr(7),
+        RunSide::Pr,
+        "GET /x",
+        request(port, "/x"),
+    )
+    .await;
     assert_eq!(
         (result.status, result.error.as_deref()),
         (None, Some(SEND_TIMEOUT_TEXT))
@@ -605,7 +635,14 @@ async fn every_value_of_a_repeated_response_header_is_kept() {
         .await;
     let host = mock.address().port();
     let (lab, _) = running_on(host);
-    let result = system_http::send(&lab.shared, &pr(7), "GET /x", request(host, "/x")).await;
+    let result = system_http::send(
+        &lab.shared,
+        &pr(7),
+        RunSide::Pr,
+        "GET /x",
+        request(host, "/x"),
+    )
+    .await;
     let cookies: Vec<&str> = result
         .headers
         .iter()

@@ -298,12 +298,30 @@ pub fn main_plan(
         ready: blocked.is_none() && steps_done && commands_approved,
         blocked,
         steps,
-        system: None,
+        system: main_system_plan(recipe, main_hash, env, facts, approval),
     }
 }
 
+/// The SYSTEM section of main's plan: the pull request's `[system]`, approved on its own for
+/// main. Main runs the pull request's forwarder image as it runs its test image, so the
+/// section has no step of its own.
+fn main_system_plan(
+    recipe: &Recipe,
+    main_hash: &str,
+    env: &EnvState,
+    facts: &Facts,
+    approval: Option<&Approval>,
+) -> Option<SystemPlan> {
+    let mut plan = system_plan(recipe, main_hash, env, facts, approval)?;
+    plan.steps.clear();
+    plan.approved = approved(approval, main_hash, STEP_SYSTEM);
+    Some(plan)
+}
+
+/// Main's services are refused for a recipe with no `[system]`: only main's system brings
+/// them up, in a project of its own.
 fn main_blocked(recipe: &Recipe, env: &EnvState, facts: &Facts, container: bool) -> Option<String> {
-    let message = if recipe.services.is_some() {
+    let message = if recipe.services.is_some() && recipe.system.is_none() {
         SERVICES_ON_MAIN
     } else if container {
         if env.engine.is_none() {
@@ -1305,6 +1323,60 @@ mod tests {
             None,
         );
         assert_eq!(plan.blocked.as_deref(), Some(NO_SANDBOX));
+    }
+
+    #[test]
+    fn mains_plan_has_its_own_system_section_and_lets_a_system_bring_services() {
+        let container = env(RunnerKind::Container, Some(colima()));
+        let mut recipe = system_recipe();
+        recipe.services = Some(crate::recipe::Services {
+            compose: "docker-compose.yml".into(),
+            names: vec!["postgres".into()],
+        });
+        let main_approval = |steps: &[&str]| Approval {
+            recipe_hash: MAIN_HASH.into(),
+            steps: steps.iter().map(|s| s.to_string()).collect(),
+            at: 0,
+        };
+        let plan = main_plan(&recipe, MAIN_HASH, &container, &running_with_image(), None);
+        assert_eq!(
+            plan.blocked, None,
+            "main's system brings the services itself"
+        );
+        let system = plan.system.expect("main's SYSTEM section");
+        assert!(system.steps.is_empty(), "main runs the PR's forwarder");
+        assert!(!system.approved);
+        // The pull request's approval of its system is not main's.
+        let pr_approval = approval(&[STEP_SYSTEM]);
+        let plan = main_plan(
+            &recipe,
+            MAIN_HASH,
+            &container,
+            &running_with_image(),
+            Some(&pr_approval),
+        );
+        assert!(!plan.system.unwrap().approved);
+        let approved = main_approval(&[STEP_SYSTEM]);
+        let plan = main_plan(
+            &recipe,
+            MAIN_HASH,
+            &container,
+            &running_with_image(),
+            Some(&approved),
+        );
+        assert!(plan.system.unwrap().approved);
+        // Without `[system]`, services still block main.
+        let mut no_system = recipe.clone();
+        no_system.system = None;
+        let plan = main_plan(
+            &no_system,
+            MAIN_HASH,
+            &container,
+            &running_with_image(),
+            None,
+        );
+        assert_eq!(plan.blocked.as_deref(), Some(SERVICES_ON_MAIN));
+        assert!(plan.system.is_none());
     }
 
     fn system_recipe() -> Recipe {

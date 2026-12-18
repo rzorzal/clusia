@@ -4979,6 +4979,212 @@ mod tests_against_a_scripted_daemon {
         );
         assert!(out.contains("run.py:\n```\nprint('ok')\n```"), "{out}");
     }
+
+    fn cload() -> clusia_core::load::LoadView {
+        clusia_core::load::LoadView {
+            slug: "mint-tokens".into(),
+            title: "Mint\u{202e} tokens".into(),
+            endpoint: "POST /oauth/token".into(),
+            method: clusia_core::system::HttpMethod::Post,
+            path: "/oauth/token".into(),
+            port: "api".into(),
+            headers: Default::default(),
+            body: None,
+            params: Default::default(),
+            inputs: Vec::new(),
+            mode: clusia_core::load::LoadMode::Closed,
+            connections: 10,
+            secs: 1,
+            warmup_secs: 0,
+            rounds: 1,
+            edited: false,
+            support: ItemSupport::Ready,
+            input_hash: "i".into(),
+            last: None,
+            comparison: None,
+            status: String::new(),
+            hash: "load-hash".into(),
+        }
+    }
+
+    fn lround(side: RunSide) -> ServerMessage {
+        let mut metrics = std::collections::BTreeMap::new();
+        metrics.insert(Metric::P95, 41_200_000);
+        metrics.insert(Metric::RequestsPerSec, 812_400);
+        event(Event::CockpitRound {
+            pr: pr(),
+            run: "run-1".into(),
+            result: Box::new(RoundResult {
+                item: ItemRef {
+                    kind: ItemKind::Load,
+                    id: "mint-tokens".into(),
+                },
+                side,
+                round: 1,
+                sha: "9be1d07".into(),
+                passed: None,
+                end: RoundEnd::Finished,
+                exit_code: None,
+                metrics,
+                outputs: Default::default(),
+                errors: Vec::new(),
+                message: None,
+                tail: String::new(),
+                took_ms: 1000,
+                at: 1,
+            }),
+        })
+    }
+
+    #[test]
+    fn run_load_on_main_streams_the_rounds_and_exits_1_when_worse() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut before = cview(
+            cscenario(ScenarioApproval::Approved),
+            MainPhase::Ready,
+            None,
+        );
+        before.loads = vec![cload()];
+        let mut after = before.clone();
+        let side = |freshness| SideView {
+            freshness,
+            sha: "9be1d07".into(),
+            rounds: 1,
+            pass: None,
+            series: Series::default(),
+            errors: Vec::new(),
+            outputs: Default::default(),
+            stopped: false,
+        };
+        let verdict = Verdict::Worse {
+            metrics: vec![Metric::P95],
+        };
+        after.loads[0].comparison = Some(ComparisonView {
+            run: "run-1".into(),
+            pr: side(Freshness::Current),
+            main: side(Freshness::Current),
+            rows: Vec::new(),
+            line: verdict_line(&verdict),
+            verdict,
+            exercises: None,
+            outcome: CompareOutcome::Done,
+            at: 1,
+        });
+        let mut running = before.clone();
+        running.activity = Some(CockpitActivity::Running {
+            run: "run-1".into(),
+            item: ItemRef {
+                kind: ItemKind::Load,
+                id: "mint-tokens".into(),
+            },
+            side: RunSide::Pr,
+            round: 1,
+            rounds: 1,
+            done_items: 0,
+            total_items: 1,
+        });
+        let asked = recording_daemon(
+            dir.path(),
+            &rt,
+            view(TestsPhase::Ready, None),
+            move |cmd, say| match cmd {
+                Request::GetCockpit { .. } => Some(Reply::Cockpit(Box::new(before.clone()))),
+                Request::RunCockpit { .. } => {
+                    let (say, running, after) = (say.clone(), running.clone(), after.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let _ = say.send(cchanged(running));
+                        let _ = say.send(lround(RunSide::Pr));
+                        let _ = say.send(lround(RunSide::Main));
+                        let _ = say.send(cchanged(after));
+                    });
+                    Some(Reply::CockpitStarted {
+                        run: "run-1".into(),
+                        skipped: Vec::new(),
+                    })
+                }
+                _ => Some(Reply::Ack),
+            },
+        );
+        let mut child = tests_cmd(dir.path(), &["--run-load", "mint-tokens", "--on-main"]);
+        let code = ended_within(&mut child, Duration::from_secs(20));
+        let (out, err) = (stdout_of(&mut child), stderr_of(&mut child));
+        assert_eq!(code, Some(1), "{out}\n{err}");
+        assert!(
+            out.contains("round 1/1 · this PR · p95 41.2 ms · "),
+            "{out}"
+        );
+        assert!(out.contains("round 1/1 · main · p95 41.2 ms · "), "{out}");
+        assert!(out.contains("Mint\\u{202e} tokens"), "{out}");
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(err.contains("worse than main"), "{err}");
+        let asked = asked.lock().unwrap();
+        let run = asked.iter().find(|c| c.starts_with("RunCockpit")).unwrap();
+        assert!(run.contains("kind: Load"), "{run}");
+        assert!(run.contains("on_main: true"), "{run}");
+        assert!(run.contains("seen: \"load-hash\""), "{run}");
+        assert!(
+            asked
+                .iter()
+                .all(|c| !c.starts_with("OpenMain") && !c.starts_with("PrepareMain")),
+            "a load run never prepares main: {asked:?}"
+        );
+    }
+
+    #[test]
+    fn write_loads_asks_for_one_endpoint_and_waits_for_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut shown = cview(
+            cscenario(ScenarioApproval::Approved),
+            MainPhase::NotCreated,
+            None,
+        );
+        shown.loads = vec![cload()];
+        let mut writing = shown.clone();
+        writing.activity = Some(CockpitActivity::Writing {
+            what: "loads".into(),
+        });
+        let asked = recording_daemon(
+            dir.path(),
+            &rt,
+            view(TestsPhase::Ready, None),
+            move |cmd, say| match cmd {
+                Request::GetCockpit { .. } => Some(Reply::Cockpit(Box::new(shown.clone()))),
+                Request::WriteLoads { .. } => {
+                    let (say, writing, shown) = (say.clone(), writing.clone(), shown.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let _ = say.send(cchanged(writing));
+                        let _ = say.send(cchanged(shown));
+                    });
+                    Some(Reply::Ack)
+                }
+                _ => Some(Reply::Ack),
+            },
+        );
+        let mut child = tests_cmd(
+            dir.path(),
+            &["--write-loads", "--endpoint", "POST /oauth/token"],
+        );
+        let code = ended_within(&mut child, Duration::from_secs(20));
+        let (out, err) = (stdout_of(&mut child), stderr_of(&mut child));
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains("LOAD · THIS PR VS MAIN · 1"), "{out}");
+        assert!(
+            out.contains(
+                "  mint-tokens  POST /oauth/token · 10 connections · as fast as it goes · not run"
+            ),
+            "{out}"
+        );
+        let asked = asked.lock().unwrap();
+        let write = asked.iter().find(|c| c.starts_with("WriteLoads")).unwrap();
+        assert!(
+            write.contains("Endpoint { endpoint: \"POST /oauth/token\" }"),
+            "{write}"
+        );
+    }
 }
 
 mod system_against_a_scripted_daemon {
@@ -6545,5 +6751,130 @@ mod system_against_a_scripted_daemon {
             lines.contains(&serde_json::json!({"process": "start", "skipped": 2})),
             "{lines:?}"
         );
+    }
+
+    fn main_view(state: SystemState) -> SystemView {
+        let mut v = sview(state);
+        v.side = RunSide::Main;
+        v
+    }
+
+    #[test]
+    fn system_main_flag_sends_side_main() {
+        // Status reads main's system.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let asked = scripted(dir.path(), &rt, tests_of(plan(true)), |cmd, _| match cmd {
+            Request::GetSystem { side, .. } => ok(Reply::System(Box::new(match side {
+                RunSide::Main => main_view(SystemState::Running),
+                RunSide::Pr => sview(SystemState::NotStarted),
+            }))),
+            _ => ok(Reply::Ack),
+        });
+        let done = finish(system_cmd(
+            dir.path(),
+            &["status", "acme/widgets#7", "--main"],
+        ));
+        assert_eq!(done.code, Some(0), "{}", done.err);
+        assert!(sent(&asked, "GetSystem")[0].contains("side: Main"));
+
+        // A stop of main's system waits for main's view; the pull request's says nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let asked = scripted(
+            dir.path(),
+            &rt,
+            tests_of(plan(true)),
+            |cmd, say| match cmd {
+                Request::StopSystem { .. } => {
+                    tell(
+                        say,
+                        100,
+                        vec![
+                            sview(SystemState::Stopped {
+                                why: StopWhy::ReviewClosed,
+                            }),
+                            main_view(SystemState::Stopped {
+                                why: StopWhy::Reviewer,
+                            }),
+                        ],
+                    );
+                    ok(Reply::System(Box::new(main_view(SystemState::Stopping))))
+                }
+                _ => ok(Reply::Ack),
+            },
+        );
+        let done = finish(system_cmd(
+            dir.path(),
+            &["stop", "acme/widgets#7", "--main"],
+        ));
+        assert_eq!(done.code, Some(0), "{}", done.err);
+        assert_eq!(done.out.trim(), "Stopped");
+        assert!(sent(&asked, "StopSystem")[0].contains("side: Main"));
+
+        // A start of main's system starts from main's plan once main is ready.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut cockpit = clusia_core::cockpit::CockpitView::new("9be1d07");
+        cockpit.main.phase = clusia_core::cockpit::MainPhase::Ready;
+        let mut main_plan = plan(true);
+        main_plan.recipe_hash = "m1".into();
+        cockpit.main.plan = Some(main_plan);
+        let asked = scripted(
+            dir.path(),
+            &rt,
+            tests_of(plan(true)),
+            move |cmd, say| match cmd {
+                Request::GetCockpit { .. } => ok(Reply::Cockpit(Box::new(cockpit.clone()))),
+                Request::StartSystem { .. } => {
+                    tell(
+                        say,
+                        100,
+                        vec![sview(SystemState::Failed), main_view(SystemState::Running)],
+                    );
+                    ok(Reply::System(Box::new(main_view(SystemState::Starting {
+                        stage: StartStage::Start,
+                    }))))
+                }
+                _ => ok(Reply::Ack),
+            },
+        );
+        let done = finish(system_cmd(
+            dir.path(),
+            &["start", "acme/widgets#7", "--main"],
+        ));
+        assert_eq!(done.code, Some(0), "{}\n{}", done.out, done.err);
+        let start = &sent(&asked, "StartSystem")[0];
+        assert!(start.contains("side: Main"), "{start}");
+        assert!(start.contains("recipe_hash: \"m1\""), "{start}");
+        assert!(
+            sent(&asked, "PrepareMain").is_empty() && sent(&asked, "PrepareTests").is_empty(),
+            "a ready main is not prepared again"
+        );
+
+        // Send goes to main's port.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let asked = scripted(dir.path(), &rt, tests_of(plan(true)), |cmd, _| match cmd {
+            Request::GetSystem { .. } => {
+                ok(Reply::System(Box::new(main_view(SystemState::Running))))
+            }
+            Request::SendEndpoint { .. } => refused("main's system is not up"),
+            _ => ok(Reply::Ack),
+        });
+        let done = finish(system_cmd(
+            dir.path(),
+            &["send", "acme/widgets#7", "1", "--main"],
+        ));
+        assert_eq!(done.code, Some(1), "{}", done.err);
+        assert!(sent(&asked, "SendEndpoint")[0].contains("side: Main"));
+
+        // The network stays per review.
+        let dir = tempfile::tempdir().unwrap();
+        let done = finish(system_cmd(
+            dir.path(),
+            &["network", "acme/widgets#7", "on", "--main"],
+        ));
+        assert_eq!(done.code, Some(2), "{}", done.err);
     }
 }

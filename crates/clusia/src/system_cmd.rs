@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
-use clusia_core::cockpit::RunSide;
+use clusia_core::cockpit::{MAIN_FIRST, RunSide};
 use clusia_core::printable::{printable, printable_lines};
 use clusia_core::system::*;
 use clusia_core::tests::{
@@ -20,6 +20,7 @@ use serde_json::json;
 
 use crate::agent::streamed;
 use crate::check::line_of;
+use crate::cockpit_cmd::{ensure_main, read_cockpit};
 use crate::review::parse_pr;
 use crate::run::{CliError, Output, connect, now_unix, unexpected};
 use crate::tests_cmd::{
@@ -56,11 +57,10 @@ pub(crate) enum SystemAction {
 }
 
 /// Which Ctrl-C a command gets: what it stops once it has started something.
-fn stop_with(action: &SystemAction) -> StopWith {
+fn stop_with(action: &SystemAction, side: RunSide) -> StopWith {
     match action {
-        SystemAction::Start { .. } | SystemAction::Restart | SystemAction::Network { .. } => {
-            StopWith::System
-        }
+        SystemAction::Start { .. } | SystemAction::Restart => StopWith::System(side),
+        SystemAction::Network { .. } => StopWith::System(RunSide::Pr),
         SystemAction::Fix | SystemAction::Endpoints { write: true } => StopWith::Tests,
         _ => StopWith::Nothing,
     }
@@ -79,6 +79,7 @@ pub(crate) async fn system(
     home: Option<&Path>,
     pr: &str,
     action: SystemAction,
+    side: RunSide,
     json: bool,
 ) -> Result<Output, CliError> {
     let pr = parse_pr(pr)?;
@@ -86,7 +87,17 @@ pub(crate) async fn system(
     if matches!(action, SystemAction::Logs { lines: 0, .. }) {
         return Err(CliError::Usage("--lines must be at least 1".into()));
     }
-    let mut stop = Interrupts::new(paths, home, pr.clone(), stop_with(&action))?;
+    if side == RunSide::Main
+        && matches!(
+            action,
+            SystemAction::Network { .. } | SystemAction::Endpoints { .. } | SystemAction::Fix
+        )
+    {
+        return Err(CliError::Usage(
+            "--main works with start, stop, restart, status, logs and send".into(),
+        ));
+    }
+    let mut stop = Interrupts::new(paths, home, pr.clone(), stop_with(&action, side))?;
     let mut client = connect(paths, home).await?;
     if opens(&action) {
         // The requests read the review's worktree, which opening prepares.
@@ -107,17 +118,21 @@ pub(crate) async fn system(
         .await?;
     }
     let (client, stop) = (&mut client, &mut stop);
+    let at = At { pr: &pr, side };
     match action {
+        SystemAction::Start { yes } if side == RunSide::Main => {
+            start_main(client, at, yes, json, stop).await
+        }
         SystemAction::Start { yes } => start(client, &pr, yes, json, stop).await,
-        SystemAction::Restart => restart(client, &pr, json, stop).await,
-        SystemAction::Stop => stop_system(client, &pr, stop).await,
-        SystemAction::Status => status(client, &pr, json, stop).await,
+        SystemAction::Restart => restart(client, at, json, stop).await,
+        SystemAction::Stop => stop_system(client, at, stop).await,
+        SystemAction::Status => status(client, at, json, stop).await,
         SystemAction::Logs {
             process,
             lines,
             follow,
-        } => logs(client, &pr, process.as_deref(), lines, follow, json, stop).await,
-        SystemAction::Send { endpoint } => send(client, &pr, &endpoint, json, stop).await,
+        } => logs(client, at, process.as_deref(), lines, follow, json, stop).await,
+        SystemAction::Send { endpoint } => send(client, at, &endpoint, json, stop).await,
         SystemAction::Network { allowed } => network(client, &pr, allowed, json, stop).await,
         SystemAction::Endpoints { write } => endpoints(client, &pr, write, json, stop).await,
         SystemAction::Fix => fix(client, &pr, json, stop).await,
@@ -157,15 +172,32 @@ fn view_json(view: &SystemView) -> serde_json::Value {
     serde_json::to_value(view).unwrap_or(serde_json::Value::Null)
 }
 
+/// Which system a command is about: the review's, on the pull request's side or main's.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    pr: &'a PrRef,
+    side: RunSide,
+}
+
+impl At<'_> {
+    /// Whether a told view is of this system.
+    fn is(&self, pr: &PrRef, view: &SystemView) -> bool {
+        pr == self.pr && view.side == self.side
+    }
+}
+
 async fn system_of(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     stop: &mut Interrupts<'_>,
 ) -> Result<SystemView, CliError> {
     match stop
         .ask(
             client,
-            Request::GetSystem { pr: pr.clone() },
+            Request::GetSystem {
+                pr: at.pr.clone(),
+                side: at.side,
+            },
             false,
             "reading the system",
         )
@@ -216,7 +248,7 @@ fn system_plan_of(
 /// reply: the last of them is newer than `first`.
 async fn settle(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     first: SystemView,
     json: bool,
     stop: &mut Interrupts<'_>,
@@ -225,7 +257,7 @@ async fn settle(
         .take_events()
         .into_iter()
         .filter_map(|(_, event)| match event {
-            Event::SystemChanged { pr: of, view } if of == *pr => Some(*view),
+            Event::SystemChanged { pr: of, view } if at.is(&of, &view) => Some(*view),
             _ => None,
         })
         .collect();
@@ -239,7 +271,7 @@ async fn settle(
             None => loop {
                 if let Event::SystemChanged { pr: of, view } =
                     stop.event(client, "the system").await?
-                    && of == *pr
+                    && at.is(&of, &view)
                 {
                     break *view;
                 }
@@ -307,7 +339,7 @@ async fn start(
         let mut shown = plan.clone();
         shown.steps.extend(system.steps.iter().cloned());
         let ready = prepare(client, pr, &shown, system_approval_of(&plan, &system), stop).await?;
-        stop.stop_with(StopWith::System);
+        stop.stop_with(StopWith::System(RunSide::Pr));
         recipe_hash = match ready.plan {
             Some(plan) => plan.recipe_hash,
             None => {
@@ -347,31 +379,89 @@ async fn start(
         )
         .await?;
     }
-    let view = settle(client, pr, reply, json, stop).await?;
+    let at = At {
+        pr,
+        side: RunSide::Pr,
+    };
+    let view = settle(client, at, reply, json, stop).await?;
+    started(&view, json)
+}
+
+/// The hash of main's plan, which main's system starts from; main is prepared first, with its
+/// own approval, when it is not ready.
+async fn main_hash(
+    client: &mut Client,
+    pr: &PrRef,
+    yes: bool,
+    prepare: bool,
+    stop: &mut Interrupts<'_>,
+) -> Result<String, CliError> {
+    let mut view = read_cockpit(client, pr, stop).await?;
+    if prepare {
+        // Preparing main is a test activity: a Ctrl-C then stops that, not a system.
+        stop.stop_with(StopWith::Tests);
+        view = ensure_main(client, pr, view, yes, stop).await?;
+        stop.stop_with(StopWith::System(RunSide::Main));
+    }
+    match view.main.plan {
+        Some(plan) => Ok(plan.recipe_hash),
+        None => Err(exit(1, MAIN_FIRST)),
+    }
+}
+
+/// Starts main's system: main's worktree runs the pull request's `[system]`, after main is
+/// ready and its plan, system included, is approved.
+async fn start_main(
+    client: &mut Client,
+    at: At<'_>,
+    yes: bool,
+    json: bool,
+    stop: &mut Interrupts<'_>,
+) -> Result<Output, CliError> {
+    let recipe_hash = main_hash(client, at.pr, yes, true, stop).await?;
+    let reply = ask_system(
+        client,
+        Request::StartSystem {
+            pr: at.pr.clone(),
+            side: RunSide::Main,
+            recipe_hash,
+            keep: true,
+        },
+        true,
+        "main's system",
+        stop,
+    )
+    .await?;
+    let view = settle(client, at, reply, json, stop).await?;
     started(&view, json)
 }
 
 async fn restart(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     json: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
-    let tests = view_of(client, pr, stop).await?;
-    let (plan, _) = system_plan_of(&tests, pr, false)?;
+    let recipe_hash = match at.side {
+        RunSide::Pr => {
+            let tests = view_of(client, at.pr, stop).await?;
+            system_plan_of(&tests, at.pr, false)?.0.recipe_hash
+        }
+        RunSide::Main => main_hash(client, at.pr, false, false, stop).await?,
+    };
     let reply = ask_system(
         client,
         Request::RestartSystem {
-            pr: pr.clone(),
-            side: RunSide::Pr,
-            recipe_hash: plan.recipe_hash,
+            pr: at.pr.clone(),
+            side: at.side,
+            recipe_hash,
         },
         true,
         "the system",
         stop,
     )
     .await?;
-    let view = settle(client, pr, reply, json, stop).await?;
+    let view = settle(client, at, reply, json, stop).await?;
     started(&view, json)
 }
 
@@ -400,7 +490,11 @@ async fn network(
         reply.state,
         SystemState::Starting { .. } | SystemState::Stopping
     ) {
-        let view = settle(client, pr, reply, json, stop).await?;
+        let at = At {
+            pr,
+            side: RunSide::Pr,
+        };
+        let view = settle(client, at, reply, json, stop).await?;
         return started(&view, json);
     }
     Ok(output(
@@ -411,14 +505,14 @@ async fn network(
 
 async fn stop_system(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
     let reply = ask_system(
         client,
         Request::StopSystem {
-            pr: pr.clone(),
-            side: RunSide::Pr,
+            pr: at.pr.clone(),
+            side: at.side,
         },
         false,
         "the system",
@@ -429,7 +523,7 @@ async fn stop_system(
         .take_events()
         .into_iter()
         .filter_map(|(_, event)| match event {
-            Event::SystemChanged { pr: of, view } if of == *pr => Some(*view),
+            Event::SystemChanged { pr: of, view } if at.is(&of, &view) => Some(*view),
             _ => None,
         })
         .collect();
@@ -441,7 +535,7 @@ async fn stop_system(
             loop {
                 if let Event::SystemChanged { pr: of, view } =
                     stop.event(client, "the system").await?
-                    && of == *pr
+                    && at.is(&of, &view)
                     && down(&view)
                 {
                     return Ok::<_, CliError>(*view);
@@ -468,11 +562,11 @@ async fn stop_system(
 
 async fn status(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     json: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
-    let view = system_of(client, pr, stop).await?;
+    let view = system_of(client, at, stop).await?;
     let code = status_exit_code(&view.state);
     let message = match code {
         1 => "the system is not healthy",
@@ -488,14 +582,15 @@ async fn status(
 
 async fn logs(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     process: Option<&str>,
     lines: u32,
     follow: bool,
     json: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
-    let view = system_of(client, pr, stop).await?;
+    let pr = at.pr;
+    let view = system_of(client, at, stop).await?;
     let wanted = pick_processes(&view, process, pr)?;
     let lines = lines.min(LOG_LINES_MAX as u32);
     // The number of the next line to print and the label, per process.
@@ -506,7 +601,7 @@ async fn logs(
                 client,
                 Request::GetSystemLogs {
                     pr: pr.clone(),
-                    side: RunSide::Pr,
+                    side: at.side,
                     process: p.id.clone(),
                     lines,
                 },
@@ -540,11 +635,12 @@ async fn logs(
         match stop.event(client, "the logs").await? {
             Event::SystemLogs {
                 pr: of,
+                side,
                 process,
                 first,
                 lines,
                 ..
-            } if of == *pr => {
+            } if of == *pr && side == at.side => {
                 let Some((expected, label)) = next.get_mut(&process) else {
                     continue;
                 };
@@ -570,7 +666,7 @@ async fn logs(
                 }
                 *expected = (*expected).max(first + lines.len() as u64);
             }
-            Event::SystemChanged { pr: of, view } if of == *pr => match view.state {
+            Event::SystemChanged { pr: of, view } if at.is(&of, &view) => match view.state {
                 SystemState::Stopped { .. } | SystemState::Failed => {
                     return follow_end(&view.state, ended);
                 }
@@ -609,12 +705,13 @@ fn print_log(process: &str, label: &str, n: u64, line: &str, json: bool) {
 
 async fn send(
     client: &mut Client,
-    pr: &PrRef,
+    at: At<'_>,
     wanted: &str,
     json: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
-    let view = system_of(client, pr, stop).await?;
+    let pr = at.pr;
+    let view = system_of(client, at, stop).await?;
     let endpoint = match pick_endpoint(&view.endpoints, wanted) {
         Ok(endpoint) => endpoint.id.clone(),
         Err(CliError::Usage(message)) => {
@@ -627,7 +724,7 @@ async fn send(
             client,
             Request::SendEndpoint {
                 pr: pr.clone(),
-                side: RunSide::Pr,
+                side: at.side,
                 endpoint,
             },
             false,
@@ -654,7 +751,15 @@ async fn endpoints(
     json: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<Output, CliError> {
-    let before = system_of(client, pr, stop).await?;
+    let before = system_of(
+        client,
+        At {
+            pr,
+            side: RunSide::Pr,
+        },
+        stop,
+    )
+    .await?;
     if !write {
         let live = before.state.is_live();
         return Ok(output(
@@ -675,12 +780,21 @@ async fn endpoints(
     for (_, event) in client.take_events() {
         if let Event::SystemChanged { pr: of, view } = event
             && of == *pr
+            && view.side == RunSide::Pr
         {
             turn = turn_end(&mut writing_seen, *view).or(turn);
         }
     }
     if turn.is_none() {
-        let now = system_of(client, pr, stop).await?;
+        let now = system_of(
+            client,
+            At {
+                pr,
+                side: RunSide::Pr,
+            },
+            stop,
+        )
+        .await?;
         let e = &now.endpoints;
         if e.writing {
             writing_seen = true;
@@ -696,6 +810,7 @@ async fn endpoints(
         }
         if let Event::SystemChanged { pr: of, view } = stop.event(client, "the endpoints").await?
             && of == *pr
+            && view.side == RunSide::Pr
         {
             turn = turn_end(&mut writing_seen, *view);
         }
@@ -736,7 +851,15 @@ async fn fix(
         Some(system) => system_plan_lines(system),
         None => vec!["The new recipe has no [system] section.".into()],
     };
-    let system = system_of(client, pr, stop).await?;
+    let system = system_of(
+        client,
+        At {
+            pr,
+            side: RunSide::Pr,
+        },
+        stop,
+    )
+    .await?;
     Ok(output(human, view_json(&system)))
 }
 

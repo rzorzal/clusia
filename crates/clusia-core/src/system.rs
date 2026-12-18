@@ -1034,12 +1034,19 @@ pub fn bytes_text(n: u64) -> String {
     format!("{}.{} KB", tenths / 10, tenths % 10)
 }
 
-/// The refusal at the systems limit, naming the reviews whose system to stop.
-pub fn systems_full_text(max: u32, others: &[PrRef]) -> String {
+/// The refusal at the systems limit, naming the systems to stop: a review's own, or its
+/// main's as `acme/widgets#7 (main)`.
+pub fn systems_full_text(max: u32, others: &[(PrRef, RunSide)]) -> String {
     let mut named: Vec<String> = {
         let mut sorted = others.to_vec();
         sorted.sort();
-        sorted.iter().map(PrRef::to_string).collect()
+        sorted
+            .iter()
+            .map(|(pr, side)| match side {
+                RunSide::Pr => pr.to_string(),
+                RunSide::Main => format!("{pr} (main)"),
+            })
+            .collect()
     };
     let limit = if max == 1 {
         "At most 1 system runs at once.".to_string()
@@ -1743,7 +1750,17 @@ mod tests {
 
     #[test]
     fn the_limit_names_the_systems_to_stop() {
-        let pr = |n: u64| format!("acme/widgets#{n}").parse::<crate::PrRef>().unwrap();
+        let pr = |n: u64| {
+            (
+                format!("acme/widgets#{n}").parse::<crate::PrRef>().unwrap(),
+                RunSide::Pr,
+            )
+        };
+        let main = |n: u64| (pr(n).0, RunSide::Main);
+        assert_eq!(
+            systems_full_text(2, &[main(7), pr(7)]),
+            "At most 2 systems run at once. Stop the system of acme/widgets#7 or acme/widgets#7 (main) first."
+        );
         assert_eq!(
             systems_full_text(2, &[pr(5)]),
             "At most 2 systems run at once. Stop the system of acme/widgets#5 first."

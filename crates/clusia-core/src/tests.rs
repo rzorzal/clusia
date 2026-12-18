@@ -471,6 +471,13 @@ pub struct TestsRecord {
     /// What is kept of the review's system: the network choice and the live system.
     #[serde(default)]
     pub system: crate::system::SystemRecord,
+    /// Main's system, started in main's worktree; its `network` is unused (the review's
+    /// choice is `system.network`).
+    #[serde(default)]
+    pub main_system: crate::system::SystemRecord,
+    /// The compose project main's system brought up, until it is taken down.
+    #[serde(default)]
+    pub main_stack: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

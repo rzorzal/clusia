@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use clusia_core::PrRef;
+use clusia_core::cockpit::RunSide;
 use clusia_core::printable::printable;
 use clusia_core::system::{
     ENDPOINTS_FILE_MAX, ENDPOINTS_MAX, Endpoint, EndpointView, EndpointsPromptContext,
@@ -255,7 +256,7 @@ pub(crate) async fn write_endpoints(shared: &Arc<Shared>, pr: &PrRef) -> Outcome
         Err(refused) => return refused.outcome(pr),
     };
     // `writing: true` goes out before the `Ack`, so a client always sees the turn begin.
-    tell_system(shared, pr).await;
+    tell_system(shared, pr, RunSide::Pr).await;
     let existing: Vec<String> = loaded.list.iter().map(Endpoint::id).collect();
     let files = shared
         .review_caches
@@ -334,7 +335,7 @@ pub(crate) async fn write_endpoints(shared: &Arc<Shared>, pr: &PrRef) -> Outcome
             }
         });
         drop(started.live);
-        tell_system(&shared, &pr).await;
+        tell_system(&shared, &pr, RunSide::Pr).await;
     });
     Outcome::Ok(Reply::Ack)
 }
