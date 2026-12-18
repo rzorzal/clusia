@@ -12,13 +12,13 @@ use serde_json::json;
 
 use crate::cli::{
     AgentCommand, AuthCommand, Command, ConfigCommand, DaemonCommand, HarnessCommand, InstallArgs,
-    OnOff, SystemCommand, UninstallArgs,
+    NotificationsCommand, OnOff, SystemCommand, UninstallArgs,
 };
 use crate::cockpit_cmd::{CockpitFlags, CockpitWanted};
 use crate::system_cmd::SystemAction;
 use crate::{
-    agent, calls, check, diagrams, harness_test, install, revalidate, review, spawn, story,
-    system_cmd, tests_cmd,
+    agent, calls, check, diagrams, harness_test, install, notifications_cmd, revalidate, review,
+    spawn, story, system_cmd, tests_cmd,
 };
 
 /// What a successful command prints: `human` normally, `json` with `--json`.
@@ -216,6 +216,12 @@ pub async fn run(
         }) => harness_test::run(paths, program, permission, json).await,
         Command::Agent(AgentCommand::Log { pr }) => agent::log(paths, home, &pr).await,
         Command::Agent(AgentCommand::Stop { pr }) => agent::stop(paths, home, &pr).await,
+        Command::Notifications(NotificationsCommand::Status) => {
+            notifications_cmd::status(paths).await
+        }
+        Command::Notifications(NotificationsCommand::Test) => {
+            notifications_cmd::test(paths, home).await
+        }
         Command::Install(args) => install_command(paths, home, &args),
         Command::Uninstall(args) => uninstall_command(paths, home, &args),
     }

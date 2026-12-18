@@ -199,6 +199,9 @@ pub enum Command {
     /// Check a custom command against Clúsia's JSON-lines protocol.
     #[command(subcommand)]
     Harness(HarnessCommand),
+    /// macOS notifications: why one did not show, and a test one.
+    #[command(subcommand)]
+    Notifications(NotificationsCommand),
     /// Put Clúsia.app, the login agent and the `clusia` command in place.
     Install(InstallArgs),
     /// Remove Clúsia.app, the login agent and the `clusia` link; your data stays.
@@ -213,6 +216,14 @@ pub enum DaemonCommand {
     Stop,
     /// Show whether clusiad is running.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotificationsCommand {
+    /// The macOS permission, Focus, quiet hours and what became of the last notifications.
+    Status,
+    /// Post a test notification through the menu bar tray and say whether macOS took it.
+    Test,
 }
 
 #[derive(Debug, Subcommand)]

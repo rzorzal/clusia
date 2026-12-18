@@ -552,6 +552,12 @@ fn permission_row(p: &mut ChildSpawnerCommands, fonts: &UiFonts, status: Permiss
             Swatch::Faint,
             "macOS asks the first time a notification is sent",
         ),
+        PermissionStatus::Provisional => (
+            "Quiet",
+            Swatch::Orange,
+            Swatch::Orange,
+            "macOS sends Clúsia's notifications to Notification Center without a banner",
+        ),
     };
     row(
         p,

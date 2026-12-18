@@ -367,6 +367,141 @@ async fn restart_never_renotifies() {
     d.stop().await;
 }
 
+async fn notification_state(c: &mut Client) -> clusia_protocol::NotificationState {
+    match c.request(Command::GetNotificationState).await.unwrap() {
+        Reply::NotificationState(state) => state,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_review_request_waits_for_a_tray_that_is_not_running() {
+    let server = github(vec![entry("1", "review_requested", None)]).await;
+    let d = TestDaemon::start_with(tempfile::tempdir().unwrap(), options(&server)).await;
+    let mut c = d.client().await;
+    sync(&mut c).await;
+    sync(&mut c).await;
+    assert_eq!(inbox(&mut c).await.len(), 1);
+    let state = notification_state(&mut c).await;
+    assert!(!state.tray_running);
+    assert_eq!(state.waiting, 1, "{state:?}");
+
+    // The tray starts (after a reinstall, a crash, a restart of the app): it gets the banner.
+    let mut listener = tray(&d).await;
+    let events = heard(&mut listener).await;
+    match banners(&events)[..] {
+        [Event::Notify { title, kind, .. }] => {
+            assert_eq!(title, "Review requested");
+            assert_eq!(*kind, Some(EventKind::ReviewRequested));
+        }
+        ref other => panic!("{other:?}"),
+    }
+    let state = notification_state(&mut c).await;
+    assert!(state.tray_running);
+    assert_eq!(state.waiting, 0);
+
+    // A second tray (a restart of the first) does not get it again.
+    drop(listener);
+    let mut again = tray(&d).await;
+    assert!(heard(&mut again).await.is_empty());
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn what_the_tray_reports_shows_in_the_notification_state() {
+    let d = TestDaemon::start().await;
+    let mut c = d.client().await;
+    let state = notification_state(&mut c).await;
+    assert_eq!(state.permission, PermissionStatus::NotDetermined);
+    assert!(!state.permission_reported);
+    assert!(state.follow_focus);
+    assert!(!state.quiet_hours.enabled);
+    assert_eq!(
+        (
+            state.quiet_hours.from.as_str(),
+            state.quiet_hours.to.as_str()
+        ),
+        ("19:00", "09:00")
+    );
+    assert_eq!((state.last_posted, state.last_refused), (None, None));
+
+    let mut listener = tray(&d).await;
+    let id = match c.request(Command::TestNotification).await.unwrap() {
+        Reply::Value(id) => id,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        banners(&heard_until(&mut listener, is_test_banner).await)
+            .iter()
+            .any(|e| matches!(e, Event::Notify { id: got, kind: None, .. } if *got == id))
+    );
+    listener
+        .request(Command::NotificationPermission {
+            status: PermissionStatus::Denied,
+        })
+        .await
+        .unwrap();
+    let report = clusia_protocol::DeliveryReport {
+        id: id.clone(),
+        kind: "test".into(),
+        pr: None,
+        posted: false,
+        reason: Some("Notifications are not allowed for this application".into()),
+        at: 100,
+    };
+    listener
+        .request(Command::NotificationOutcome {
+            report: report.clone(),
+        })
+        .await
+        .unwrap();
+    let state = notification_state(&mut c).await;
+    assert_eq!(state.permission, PermissionStatus::Denied);
+    assert!(state.permission_reported);
+    assert_eq!(state.last_refused, Some(report));
+    assert_eq!(state.last_posted, None);
+
+    let posted = clusia_protocol::DeliveryReport {
+        posted: true,
+        reason: None,
+        ..notification_state(&mut c).await.last_refused.unwrap()
+    };
+    listener
+        .request(Command::NotificationOutcome {
+            report: posted.clone(),
+        })
+        .await
+        .unwrap();
+    let state = notification_state(&mut c).await;
+    assert_eq!(state.last_posted, Some(posted));
+    assert!(state.last_refused.is_some(), "the last refusal stays");
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn a_banner_the_settings_silence_is_recorded_with_why() {
+    let server = github(vec![entry("1", "review_requested", None)]).await;
+    let d = TestDaemon::start_with(tempfile::tempdir().unwrap(), options(&server)).await;
+    let mut listener = tray(&d).await;
+    let mut c = d.client().await;
+    c.request(Command::SetConfigValue {
+        key: "notifications.events.review_requested.macos".into(),
+        value: "false".into(),
+    })
+    .await
+    .unwrap();
+    sync(&mut c).await;
+    sync(&mut c).await;
+    assert!(banners(&heard(&mut listener).await).is_empty());
+    let refused = notification_state(&mut c).await.last_refused.unwrap();
+    assert_eq!(refused.kind, "review_requested");
+    assert_eq!(refused.pr, Some(pr7()));
+    assert!(!refused.posted);
+    assert!(refused.reason.unwrap().contains("off"));
+    assert_eq!(inbox(&mut c).await.len(), 1, "the inbox still has it");
+    d.stop().await;
+}
+
 #[tokio::test]
 async fn a_burst_becomes_one_notification() {
     let feed: Vec<Value> = (0..20)
@@ -558,10 +693,10 @@ async fn a_test_notification_goes_to_the_tray_and_stays_out_of_the_inbox() {
     let d = TestDaemon::start().await;
     let mut listener = tray(&d).await;
     let mut c = d.client().await;
-    assert_eq!(
+    assert!(matches!(
         c.request(Command::TestNotification).await.unwrap(),
-        Reply::Ack
-    );
+        Reply::Value(id) if id.starts_with("test-")
+    ));
     match banners(&heard_until(&mut listener, is_test_banner).await)[..] {
         [
             Event::Notify {

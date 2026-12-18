@@ -8,10 +8,15 @@ use std::path::Path;
 
 use clusia_core::config::{EventKind, Notifications};
 use clusia_core::logging::local_date;
-use clusia_core::notify::{LocalTime, NotifyEvent, Recent, SyncProblem, decide, subtitle};
+use clusia_core::notify::{
+    LocalTime, NotifyEvent, Recent, Silenced, SyncProblem, decide, in_dnd, silenced, subtitle,
+};
 use clusia_core::time::parse_rfc3339;
 use clusia_core::{CommitInfo, OpenTarget, PrRef, Review};
-use clusia_protocol::{Event, InboxItem, PermissionStatus, SyncState, topics};
+use clusia_protocol::{
+    DeliveryReport, Event, InboxItem, NotificationState, PermissionStatus, QuietHours, SyncState,
+    topics,
+};
 use clusia_provider::{CheckState, GitHub, Notification};
 
 use crate::inbox::InboxData;
@@ -199,6 +204,8 @@ pub(crate) struct Processed {
     pub changed: bool,
     /// A new event that would make a banner were it not part of a burst.
     pub posts: bool,
+    /// Why a new event made no banner.
+    pub silenced: Option<Silenced>,
 }
 
 /// What `Engine::process_batch` made of several events.
@@ -207,6 +214,8 @@ pub(crate) struct Batch {
     pub banners: Vec<Event>,
     /// The inbox or the remembered keys changed and must be saved.
     pub changed: bool,
+    /// The new events that made no banner, and why.
+    pub silenced: Vec<DeliveryReport>,
 }
 
 /// The persisted inbox plus the short-term memory that routing needs.
@@ -250,10 +259,12 @@ impl Engine {
                 notify: None,
                 changed: false,
                 posts: false,
+                silenced: None,
             };
         }
         self.data.remember(&event.key, event.at);
         let decision = decide(&event, cfg, local, &self.recent);
+        let why = silenced(&event, cfg, local, &self.recent);
         let posts = decide(&event, cfg, local, &Recent::default()).macos;
         if decision.tray {
             self.data.push(InboxItem {
@@ -278,6 +289,7 @@ impl Engine {
                 sound: decision.sound.map(|s| s.as_str().to_string()),
                 time_sensitive: event.is_urgent() || !cfg.follow_focus,
                 open: event.open.clone(),
+                kind: Some(event.kind),
             }
         });
         self.recent.prune(event.at);
@@ -285,6 +297,7 @@ impl Engine {
             notify,
             changed: true,
             posts,
+            silenced: why,
         }
     }
 
@@ -298,6 +311,7 @@ impl Engine {
     ) -> Batch {
         events.sort_by_key(|e| (e.at, priority(e.kind)));
         let mut changed = false;
+        let mut quiet = Vec::new();
         // Each banner with the titles of the events it stands for: its own, then those that
         // the grouping window folded into it.
         let mut banners: Vec<(Event, Option<PrRef>, Vec<String>)> = Vec::new();
@@ -306,8 +320,19 @@ impl Engine {
         for event in events {
             let pr = event.pr.clone();
             let title = event.title.clone();
+            let (key, kind, at) = (event.key.clone(), event.kind, event.at);
             let processed = self.process(event, cfg, local);
             changed |= processed.changed;
+            if let Some(why) = processed.silenced {
+                quiet.push(DeliveryReport {
+                    id: key,
+                    kind: kind.as_str().to_string(),
+                    pr: pr.clone(),
+                    posted: false,
+                    reason: Some(why.reason().to_string()),
+                    at,
+                });
+            }
             match processed.notify {
                 Some(banner) => {
                     if let Some(pr) = &pr {
@@ -334,7 +359,11 @@ impl Engine {
                 banner
             })
             .collect();
-        Batch { banners, changed }
+        Batch {
+            banners,
+            changed,
+            silenced: quiet,
+        }
     }
 
     /// Whether the feed may be read at `now`, which then counts as its last read.
@@ -402,10 +431,161 @@ pub(crate) async fn deliver(shared: &Shared, events: Vec<NotifyEvent>) {
     }
     let unseen = engine.data.unseen();
     drop(engine);
+    for report in batch.silenced {
+        tracing::warn!(
+            id = %report.id,
+            kind = %report.kind,
+            pr = %pr_text(report.pr.as_ref()),
+            reason = report.reason.as_deref().unwrap_or_default(),
+            "no macOS notification"
+        );
+        refused(shared, report);
+    }
     for banner in batch.banners {
-        shared.publish(topics::TRAY, banner);
+        announce(shared, banner);
     }
     shared.publish(topics::TRAY, Event::InboxChanged { unseen });
+}
+
+// ---- delivery -----------------------------------------------------------------------------
+
+/// Banners kept for a tray that is not running, at most.
+const WAITING_MAX: usize = 10;
+/// A banner that waited longer than this is dropped: the inbox still has it.
+const WAITING_FOR: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// What the daemon knows about getting banners on screen.
+#[derive(Debug, Default)]
+pub(crate) struct Delivery {
+    /// What the tray last reported; `None` until one did.
+    permission: Option<PermissionStatus>,
+    last_posted: Option<DeliveryReport>,
+    last_refused: Option<DeliveryReport>,
+    /// Banners published while no tray listened, oldest first.
+    waiting: std::collections::VecDeque<(std::time::Instant, Event)>,
+}
+
+impl Delivery {
+    /// Keeps `banner` for the next tray, dropping the oldest one past the limit.
+    fn wait(&mut self, banner: Event, now: std::time::Instant) {
+        if self.waiting.len() == WAITING_MAX {
+            self.waiting.pop_front();
+        }
+        self.waiting.push_back((now, banner));
+    }
+
+    /// The banners still worth posting at `now`, oldest first; none are kept.
+    fn take_waiting(&mut self, now: std::time::Instant) -> Vec<Event> {
+        self.waiting
+            .drain(..)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < WAITING_FOR)
+            .map(|(_, banner)| banner)
+            .collect()
+    }
+}
+
+fn delivery(shared: &Shared) -> std::sync::MutexGuard<'_, Delivery> {
+    shared.delivery.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn pr_text(pr: Option<&PrRef>) -> String {
+    pr.map(ToString::to_string).unwrap_or_default()
+}
+
+/// The pull request a banner is about, from where a click on it goes.
+fn banner_pr(open: &OpenTarget) -> Option<&PrRef> {
+    match open {
+        OpenTarget::Review { pr, .. } => Some(pr),
+        OpenTarget::Home { pr } => pr.as_ref(),
+        OpenTarget::Config { .. } => None,
+    }
+}
+
+/// Sends `banner` to the tray, or keeps it until a tray starts: one published while none
+/// listens would be lost, and its event is never announced again.
+pub(crate) fn announce(shared: &Shared, banner: Event) {
+    let Event::Notify { id, kind, open, .. } = &banner else {
+        shared.publish(topics::TRAY, banner);
+        return;
+    };
+    let kind = kind.map_or("test", |k| k.as_str());
+    let pr = pr_text(banner_pr(open));
+    // Checked under the lock that `tray_started` takes after counting the new tray, so a
+    // banner is either published to it or kept for it.
+    let mut state = delivery(shared);
+    if shared
+        .tray_listeners
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0
+    {
+        tracing::info!(%id, %kind, %pr, "notification sent to the tray");
+        drop(state);
+        shared.publish(topics::TRAY, banner);
+    } else {
+        tracing::warn!(%id, %kind, %pr, "no tray is running; the notification waits for one");
+        state.wait(banner, std::time::Instant::now());
+    }
+}
+
+/// A tray subscribed: it gets the banners that waited for it.
+pub(crate) fn tray_started(shared: &Shared) {
+    let mut state = delivery(shared);
+    let waiting = state.take_waiting(std::time::Instant::now());
+    if !waiting.is_empty() {
+        tracing::info!(
+            count = waiting.len(),
+            "sending the notifications that waited for the tray"
+        );
+    }
+    for banner in waiting {
+        shared.publish(topics::TRAY, banner);
+    }
+}
+
+fn refused(shared: &Shared, report: DeliveryReport) {
+    delivery(shared).last_refused = Some(report);
+}
+
+/// The tray's word on a banner.
+pub(crate) fn outcome(shared: &Shared, report: DeliveryReport) {
+    if report.posted {
+        tracing::info!(id = %report.id, kind = %report.kind, pr = %pr_text(report.pr.as_ref()), "the tray posted a notification");
+        delivery(shared).last_posted = Some(report);
+    } else {
+        tracing::warn!(
+            id = %report.id,
+            kind = %report.kind,
+            pr = %pr_text(report.pr.as_ref()),
+            reason = report.reason.as_deref().unwrap_or_default(),
+            "the tray could not post a notification"
+        );
+        refused(shared, report);
+    }
+}
+
+/// Where notifications stand, for `GetNotificationState`.
+pub(crate) async fn state(shared: &Shared) -> NotificationState {
+    let cfg = shared.config.read().await.notifications.clone();
+    let tray_running = shared
+        .tray_listeners
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0;
+    let state = delivery(shared);
+    NotificationState {
+        permission: state.permission.unwrap_or_default(),
+        permission_reported: state.permission.is_some(),
+        tray_running,
+        follow_focus: cfg.follow_focus,
+        quiet_hours: QuietHours {
+            enabled: cfg.dnd.enabled,
+            from: cfg.dnd.from.to_string(),
+            to: cfg.dnd.to.to_string(),
+            now: in_dnd(&cfg.dnd, LocalTime::from_unix(now_unix())),
+        },
+        waiting: state.waiting.len(),
+        last_posted: state.last_posted.clone(),
+        last_refused: state.last_refused.clone(),
+    }
 }
 
 // ---- sources ----------------------------------------------------------------------------
@@ -831,26 +1011,35 @@ pub(crate) async fn mark_seen(shared: &Shared, ids: &[String]) {
 }
 
 pub(crate) fn set_permission(shared: &Shared, status: PermissionStatus) {
-    *shared.permission.lock().unwrap_or_else(|p| p.into_inner()) = status;
+    let before = delivery(shared).permission.replace(status);
+    if before != Some(status) {
+        if status == PermissionStatus::Allowed {
+            tracing::info!(?status, "the tray reported the notification permission");
+        } else {
+            tracing::warn!(?status, "the tray reported the notification permission");
+        }
+    }
 }
 
 pub(crate) fn permission(shared: &Shared) -> PermissionStatus {
-    *shared.permission.lock().unwrap_or_else(|p| p.into_inner())
+    delivery(shared).permission.unwrap_or_default()
 }
 
 /// A banner with the chosen sound, straight to the tray: it skips the settings, the inbox and
-/// the dedupe, because its whole point is to show that banners arrive.
-pub(crate) async fn send_test(shared: &Shared) {
+/// the dedupe, because its whole point is to show that banners arrive. Returns its id.
+pub(crate) async fn send_test(shared: &Shared) -> String {
     let notifications = shared.config.read().await.notifications.clone();
     // Nanoseconds, so two tests a second apart still have different ids.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let id = format!("test-{nanos}");
+    tracing::info!(%id, "test notification sent to the tray");
     shared.publish(
         topics::TRAY,
         Event::Notify {
-            id: format!("test-{nanos}"),
+            id: id.clone(),
             title: "Test notification".into(),
             subtitle: String::new(),
             body: "If you can read this, notifications work.".into(),
@@ -859,8 +1048,10 @@ pub(crate) async fn send_test(shared: &Shared) {
                 page: "notifications".into(),
             },
             time_sensitive: !notifications.follow_focus,
+            kind: None,
         },
     );
+    id
 }
 
 #[cfg(test)]
@@ -904,6 +1095,53 @@ mod tests {
     fn mention(n: u64, at_secs: i64, pr: &str) -> NotifyEvent {
         let pr: PrRef = pr.parse().unwrap();
         NotifyEvent::mentioned(&pr, "t", "octo", format!("comment:{pr}:{n}"), at_secs)
+    }
+
+    fn banner(id: &str) -> Event {
+        Event::Notify {
+            id: id.into(),
+            title: "t".into(),
+            subtitle: String::new(),
+            body: "b".into(),
+            sound: None,
+            open: OpenTarget::Home { pr: None },
+            time_sensitive: false,
+            kind: Some(EventKind::ReviewRequested),
+        }
+    }
+
+    fn ids(banners: &[Event]) -> Vec<String> {
+        banners
+            .iter()
+            .map(|b| match b {
+                Event::Notify { id, .. } => id.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn banners_wait_for_a_tray_within_a_limit() {
+        let start = std::time::Instant::now();
+        let mut d = Delivery::default();
+        for i in 0..=WAITING_MAX {
+            d.wait(banner(&format!("n{i}")), start);
+        }
+        let kept = d.take_waiting(start + Duration::from_secs(1));
+        assert_eq!(kept.len(), WAITING_MAX);
+        assert_eq!(ids(&kept)[0], "n1", "the oldest went first");
+        assert!(
+            d.take_waiting(start).is_empty(),
+            "each banner is taken once"
+        );
+
+        d.wait(banner("old"), start);
+        d.wait(banner("new"), start + WAITING_FOR);
+        assert_eq!(
+            ids(&d.take_waiting(start + WAITING_FOR + Duration::from_secs(1))),
+            ["new"],
+            "a banner that waited too long is dropped; the inbox still has it"
+        );
     }
 
     #[test]

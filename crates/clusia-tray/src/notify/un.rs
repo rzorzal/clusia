@@ -80,11 +80,10 @@ impl CenterDelegate {
 }
 
 fn status_of(s: UNAuthorizationStatus) -> PermissionStatus {
-    if s == UNAuthorizationStatus::Authorized
-        || s == UNAuthorizationStatus::Provisional
-        || s == UNAuthorizationStatus::Ephemeral
-    {
+    if s == UNAuthorizationStatus::Authorized || s == UNAuthorizationStatus::Ephemeral {
         PermissionStatus::Allowed
+    } else if s == UNAuthorizationStatus::Provisional {
+        PermissionStatus::Provisional
     } else if s == UNAuthorizationStatus::Denied {
         PermissionStatus::Denied
     } else {
@@ -92,14 +91,18 @@ fn status_of(s: UNAuthorizationStatus) -> PermissionStatus {
     }
 }
 
+type OnPosted = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+
 /// Posts through the system notification center. `on_open` gets the `userInfo.open` JSON of a
-/// clicked notification; `on_status` gets every permission status read or granted. Both run
-/// on a UserNotifications queue, not the main thread (the callers hop to the main one).
+/// clicked notification; `on_status` gets every permission status read or granted; `on_posted`
+/// gets the id of each banner handed over and the error macOS refused it with, if it did. All
+/// run on a UserNotifications queue, not the main thread (the callers hop to the main one).
 pub struct UNPoster {
     center: Retained<UNUserNotificationCenter>,
     // The center keeps only a weak reference to its delegate.
     _delegate: Retained<CenterDelegate>,
     on_status: Arc<dyn Fn(PermissionStatus) + Send + Sync>,
+    on_posted: OnPosted,
     last: Arc<Mutex<PermissionStatus>>,
 }
 
@@ -110,6 +113,7 @@ impl UNPoster {
         _mtm: MainThreadMarker,
         on_open: impl Fn(String) + Send + Sync + 'static,
         on_status: impl Fn(PermissionStatus) + Send + Sync + 'static,
+        on_posted: impl Fn(String, Option<String>) + Send + Sync + 'static,
     ) -> Self {
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let delegate = CenterDelegate::new(Box::new(on_open));
@@ -125,6 +129,7 @@ impl UNPoster {
                 }
                 on_status(status);
             }),
+            on_posted: Arc::new(on_posted),
             last,
         }
     }
@@ -158,10 +163,11 @@ impl Poster for UNPoster {
             None,
         );
         let id = n.id.clone();
+        let on_posted = self.on_posted.clone();
         let done = RcBlock::new(move |error: *mut NSError| {
-            if !error.is_null() {
-                tracing::warn!(%id, "the notification was not posted");
-            }
+            // SAFETY: a non-null error is a valid NSError for the call's duration.
+            let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+            on_posted(id.clone(), error);
         });
         self.center
             .addNotificationRequest_withCompletionHandler(&request, Some(&done));

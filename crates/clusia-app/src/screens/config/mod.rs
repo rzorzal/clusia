@@ -1279,6 +1279,8 @@ mod tests {
         assert!(has(&mut app, "Off"));
         status(&mut app, clusia_protocol::PermissionStatus::NotDetermined);
         assert!(has(&mut app, "Not asked yet"));
+        status(&mut app, clusia_protocol::PermissionStatus::Provisional);
+        assert!(has(&mut app, "Quiet"));
         let settings = testing::find::<OpenLink>(&mut app, |l| {
             l.0 == crate::platform_open::NOTIFICATION_SETTINGS
         });

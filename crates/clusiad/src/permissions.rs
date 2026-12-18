@@ -1587,6 +1587,8 @@ mod tests {
     #[tokio::test]
     async fn the_tray_hears_of_a_request_only_when_no_window_holds_the_review() {
         let mut lab = lab();
+        // A running tray: with none, the banner would wait for one.
+        let _tray = crate::connection::Listener::new(&lab.shared, |s| &s.tray_listeners, None);
         let asked = lab.ask("Bash", bash("make"));
         let (id, _) = lab.requested().await;
         answer(&lab.shared, &id, PermissionAnswerKind::Once).await;

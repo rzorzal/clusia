@@ -221,8 +221,16 @@ pub enum Command {
     NotificationPermission {
         status: PermissionStatus,
     },
-    /// Send a notification through the whole path, regardless of the event settings.
+    /// Send a notification through the whole path, regardless of the event settings. The
+    /// reply is `Value` with the banner's id, which the tray's `NotificationOutcome` names.
     TestNotification,
+    /// The tray's report of one banner: posted by macOS, or refused and why.
+    NotificationOutcome {
+        report: DeliveryReport,
+    },
+    /// Where notifications stand: the permission, the settings that silence them and what
+    /// happened to the last ones.
+    GetNotificationState,
     /// Turn the login item on or off (rewrites its `RunAtLoad`).
     SetStartAtLogin {
         on: bool,
@@ -749,6 +757,7 @@ pub enum Reply {
     Reviews(Vec<ReviewSummary>),
     Activity(ActivitySummary),
     Delivered(usize),
+    NotificationState(NotificationState),
     Media(MediaFile),
     Profile(Profile),
     Gifs(GifPage),
@@ -877,6 +886,53 @@ pub enum PermissionStatus {
     /// macOS has not been asked yet.
     #[default]
     NotDetermined,
+    /// Allowed quietly: notifications go to Notification Center without a banner or a sound.
+    Provisional,
+}
+
+/// What became of one notification, on its way to macOS or before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReport {
+    pub id: String,
+    /// The event kind (`review_requested`, …), `test` for a test notification.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrRef>,
+    pub posted: bool,
+    /// Why it was not posted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// `GetNotificationState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationState {
+    /// What the tray last reported; `NotDetermined` also when no tray reported yet.
+    pub permission: PermissionStatus,
+    /// A tray reported the permission since the daemon started.
+    pub permission_reported: bool,
+    pub tray_running: bool,
+    /// Banners stay silent while a macOS Focus is on.
+    pub follow_focus: bool,
+    pub quiet_hours: QuietHours,
+    /// Banners waiting for a tray to start.
+    pub waiting: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_posted: Option<DeliveryReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refused: Option<DeliveryReport>,
+}
+
+/// The quiet hours as configured, and whether they hold now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHours {
+    pub enabled: bool,
+    /// `HH:MM`.
+    pub from: String,
+    pub to: String,
+    pub now: bool,
 }
 
 /// One row of the notification inbox.
@@ -1060,6 +1116,9 @@ pub enum Event {
         /// Break through a macOS Focus (interruption level `timeSensitive`); off is `active`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         time_sensitive: bool,
+        /// What the banner is about; `None` for a test notification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<EventKind>,
     },
     /// The number of unseen inbox rows changed (topic `tray`).
     InboxChanged {
@@ -3057,11 +3116,12 @@ mod tests {
                     thread: Some("PRRT_1".into()),
                 },
                 time_sensitive: false,
+                kind: Some(EventKind::ReviewRequested),
             },
         };
         assert_eq!(
             wire(&notify),
-            r#"{"type":"event","topic":"tray","event":{"notify":{"id":"n1","title":"Review requested","subtitle":"acme/widgets #7","body":"@octo asked you to review","sound":"leaf","open":{"review":{"pr":"acme/widgets#7","thread":"PRRT_1"}}}}}"#
+            r#"{"type":"event","topic":"tray","event":{"notify":{"id":"n1","title":"Review requested","subtitle":"acme/widgets #7","body":"@octo asked you to review","sound":"leaf","open":{"review":{"pr":"acme/widgets#7","thread":"PRRT_1"}},"kind":"review_requested"}}}"#
         );
         let silent = Event::Notify {
             id: "n2".into(),
@@ -3071,6 +3131,7 @@ mod tests {
             sound: None,
             open: OpenTarget::Config { page: "git".into() },
             time_sensitive: false,
+            kind: None,
         };
         assert_eq!(
             wire(&silent),
@@ -3084,6 +3145,7 @@ mod tests {
             sound: None,
             open: OpenTarget::Home { pr: None },
             time_sensitive: true,
+            kind: None,
         };
         assert_eq!(
             wire(&focus_override),
@@ -3097,6 +3159,7 @@ mod tests {
             old_notify,
             Event::Notify {
                 time_sensitive: false,
+                kind: None,
                 ..
             }
         ));
@@ -3163,6 +3226,7 @@ mod tests {
             (PermissionStatus::Allowed, r#""allowed""#),
             (PermissionStatus::Denied, r#""denied""#),
             (PermissionStatus::NotDetermined, r#""not_determined""#),
+            (PermissionStatus::Provisional, r#""provisional""#),
         ] {
             assert_eq!(wire(&status), text);
         }
@@ -3180,6 +3244,7 @@ mod tests {
             sound: Some("tick".into()),
             open: OpenTarget::Home { pr: Some(acme7()) },
             time_sensitive: false,
+            kind: Some(EventKind::Mentioned),
         });
         round_trip(Event::Notify {
             id: "n".into(),
@@ -3189,6 +3254,7 @@ mod tests {
             sound: None,
             open: OpenTarget::Home { pr: None },
             time_sensitive: true,
+            kind: None,
         });
         for cmd in [
             Command::TestNotification,
@@ -3198,9 +3264,42 @@ mod tests {
             Command::NotificationPermission {
                 status: PermissionStatus::Denied,
             },
+            Command::GetNotificationState,
+            Command::NotificationOutcome {
+                report: DeliveryReport {
+                    id: "test-1".into(),
+                    kind: "test".into(),
+                    pr: Some(acme7()),
+                    posted: false,
+                    reason: Some("permission denied".into()),
+                    at: 5,
+                },
+            },
         ] {
             round_trip(ClientMessage::Request { id: 1, cmd });
         }
+        round_trip(Reply::NotificationState(NotificationState {
+            permission: PermissionStatus::Provisional,
+            permission_reported: true,
+            tray_running: false,
+            follow_focus: true,
+            quiet_hours: QuietHours {
+                enabled: true,
+                from: "19:00".into(),
+                to: "09:00".into(),
+                now: false,
+            },
+            waiting: 1,
+            last_posted: None,
+            last_refused: Some(DeliveryReport {
+                id: "n".into(),
+                kind: "mentioned".into(),
+                pr: None,
+                posted: false,
+                reason: None,
+                at: 1,
+            }),
+        }));
     }
 
     #[test]

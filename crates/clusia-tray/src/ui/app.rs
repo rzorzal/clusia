@@ -113,8 +113,19 @@ fn deliver(update: Update) {
             }
         }),
         Update::Notify(note) => UI.with_borrow_mut(|ui| {
-            if let Some(notifier) = ui.as_mut().and_then(|ui| ui.notifier.as_mut()) {
-                notifier.notify(&note);
+            let Some(ui) = ui else {
+                return;
+            };
+            let refused = match ui.notifier.as_mut() {
+                Some(notifier) => notifier.notify(&note),
+                None => Some(notify::refuse(
+                    &note,
+                    notify::NOT_IN_BUNDLE,
+                    notify::now_unix(),
+                )),
+            };
+            if let Some(report) = refused {
+                ui.send(Outgoing::Delivery(report));
             }
         }),
         Update::Refreshed => UI.with_borrow_mut(|ui| {
@@ -147,6 +158,18 @@ fn permission_changed(status: PermissionStatus) {
             && let Some(changed) = notifier.status_changed(status)
         {
             ui.send(Outgoing::Permission(changed));
+        }
+    });
+}
+
+/// macOS answered for a banner (hopped to the main queue): the daemon hears what became of it.
+fn notification_answered(id: &str, error: Option<String>) {
+    UI.with_borrow_mut(|ui| {
+        if let Some(ui) = ui
+            && let Some(notifier) = ui.notifier.as_mut()
+            && let Some(report) = notifier.answered(id, error, notify::now_unix())
+        {
+            ui.send(Outgoing::Delivery(report));
         }
     });
 }
@@ -189,6 +212,7 @@ fn make_poster(mtm: MainThreadMarker) -> Option<Notifier<UNPoster>> {
         mtm,
         |json| DispatchQueue::main().exec_async(move || notification_clicked(&json)),
         |status| DispatchQueue::main().exec_async(move || permission_changed(status)),
+        |id, error| DispatchQueue::main().exec_async(move || notification_answered(&id, error)),
     );
     Some(Notifier::new(poster))
 }
@@ -561,6 +585,9 @@ pub fn run(
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     // Registered before the run loop starts, so a click that launched the app is delivered.
     let notifier = make_poster(mtm);
+    if notifier.is_none() {
+        tracing::warn!("{}", notify::NOT_IN_BUNDLE);
+    }
     let delegate = Delegate::new(
         mtm,
         Setup {

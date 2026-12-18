@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clusia_core::{PrFilter, ReviewState};
-use clusia_protocol::message::PermissionStatus;
+use clusia_protocol::message::{DeliveryReport, PermissionStatus};
 use clusia_protocol::{Client, ClientError, Command, Event, Reply, topics};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -63,6 +63,7 @@ fn refresh_for(event: Event, snap: &mut Snapshot, send: &impl Fn(Update)) -> Ref
             sound,
             open,
             time_sensitive,
+            kind,
         } => {
             send(Update::Notify(Box::new(Notification {
                 id,
@@ -72,6 +73,7 @@ fn refresh_for(event: Event, snap: &mut Snapshot, send: &impl Fn(Update)) -> Ref
                 sound,
                 open,
                 time_sensitive,
+                kind,
             })));
             Refresh::default()
         }
@@ -119,6 +121,8 @@ pub enum Outgoing {
     Config(String, String),
     /// What macOS lets the tray post (`NotificationPermission`).
     Permission(PermissionStatus),
+    /// What became of a banner (`NotificationOutcome`).
+    Delivery(DeliveryReport),
     /// `MarkInboxSeen`; no ids means all of them.
     MarkInboxSeen(Vec<String>),
     SyncNow,
@@ -266,6 +270,9 @@ async fn session(
                     Outgoing::Config(key, value) => write_config(&mut client, send, key, value).await?,
                     Outgoing::Permission(status) => {
                         request(&mut client, Command::NotificationPermission { status }).await?;
+                    }
+                    Outgoing::Delivery(report) => {
+                        request(&mut client, Command::NotificationOutcome { report }).await?;
                     }
                     Outgoing::MarkInboxSeen(ids) => {
                         request(&mut client, Command::MarkInboxSeen { ids }).await?;

@@ -159,6 +159,35 @@ fn full_lifecycle() {
 }
 
 #[test]
+fn notifications_status_and_test_say_why_nothing_shows() {
+    let h = Home::new();
+    assert_eq!(
+        h.clusia(&["notifications", "status"]).status.code(),
+        Some(3)
+    );
+    assert!(h.clusia(&["daemon", "start"]).status.success());
+
+    let o = h.clusia(&["--json", "notifications", "status"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["tray_running"], false);
+    assert_eq!(v["permission"], "not_determined");
+    assert_eq!(v["permission_reported"], false);
+    assert_eq!(v["follow_focus"], true);
+    assert!(v["waiting"].is_u64(), "{v}");
+
+    let o = h.clusia(&["notifications", "status"]);
+    let text = stdout(&o);
+    assert!(text.contains("macOS permission: unknown"), "{text}");
+    assert!(text.contains("Tray:             not running"), "{text}");
+
+    // No tray in tests: the test notification is refused before it gets anywhere.
+    let o = h.clusia(&["notifications", "test"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("tray is not running"), "{}", stderr(&o));
+}
+
+#[test]
 fn invalid_config_value_exits_1() {
     let h = Home::new();
     assert!(h.clusia(&["daemon", "start"]).status.success());

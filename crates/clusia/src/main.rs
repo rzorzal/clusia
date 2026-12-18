@@ -8,6 +8,7 @@ mod diagrams;
 mod harness;
 mod harness_test;
 mod install;
+mod notifications_cmd;
 mod revalidate;
 mod review;
 mod run;

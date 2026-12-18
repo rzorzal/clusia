@@ -10,7 +10,7 @@ use clusia_core::config::AuthSource;
 use clusia_core::{Config, FileDiff, Paths, PrRef, PrSummary};
 use clusia_git::{LocalClone, RepoId};
 use clusia_platform::SecretStore;
-use clusia_protocol::{Event, PermissionStatus, SyncStatus};
+use clusia_protocol::{Event, SyncStatus};
 use clusia_provider::{GitHub, Token, TokenOrigin};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 
@@ -251,8 +251,9 @@ pub(crate) struct Shared {
     pub engine: Mutex<Engine>,
     /// State files set aside since the last sync, as (the file, the name it was moved to).
     pub recovered: std::sync::Mutex<Vec<(String, String)>>,
-    /// What the tray last reported about macOS notification permission. In memory only.
-    pub permission: std::sync::Mutex<PermissionStatus>,
+    /// The permission the tray last reported, what became of the last banners and the banners
+    /// waiting for a tray. In memory only.
+    pub delivery: std::sync::Mutex<crate::notifications::Delivery>,
     /// Wakes the task that looks at the checks of your pull requests.
     pub checks_wake: Notify,
 }
@@ -345,7 +346,7 @@ impl Shared {
             first_sync_done,
             engine: Mutex::new(Engine::new(inbox.data)),
             recovered: std::sync::Mutex::new(recovered),
-            permission: std::sync::Mutex::new(PermissionStatus::default()),
+            delivery: std::sync::Mutex::new(Default::default()),
             checks_wake: Notify::new(),
         }
     }
