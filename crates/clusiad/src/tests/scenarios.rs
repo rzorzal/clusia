@@ -10,12 +10,12 @@ use std::sync::atomic::Ordering;
 use clusia_core::PrRef;
 use clusia_core::cockpit::{
     COCKPIT_CHANGED, CockpitActivity, CockpitScope, CockpitView, CopilotView, E2E_DIR,
-    EDITS_MAX_BYTES, Input, InputView, ItemKind, ItemRef, ItemSupport, LOAD_LATER, NO_REVIEW,
-    ROUNDS_MAX, SCENARIO_FILE_MAX_BYTES, SCENARIO_METRICS, SCENARIO_ROUNDS_MIN,
-    SCENARIO_TIMEOUT_MAX, SCENARIO_TIMEOUT_MIN, SCENARIOS_MAX, SCRIPT_MAX_BYTES, ScenarioApproval,
-    ScenarioBlock, ScenarioEdits, ScenarioInput, ScenarioScript, ScenarioView, ScriptMeta,
-    StoredScenario, approval_hash, check_input, scenario_hash, scenario_input_hash,
-    scenario_status, scenarios_hash, script_sha, valid_scenario_slug, valid_script_name,
+    EDITS_MAX_BYTES, Input, InputView, ItemKind, ItemRef, ItemSupport, NO_REVIEW, ROUNDS_MAX,
+    SCENARIO_FILE_MAX_BYTES, SCENARIO_METRICS, SCENARIO_ROUNDS_MIN, SCENARIO_TIMEOUT_MAX,
+    SCENARIO_TIMEOUT_MIN, SCENARIOS_MAX, SCRIPT_MAX_BYTES, ScenarioApproval, ScenarioBlock,
+    ScenarioEdits, ScenarioInput, ScenarioScript, ScenarioView, ScriptMeta, StoredScenario,
+    approval_hash, check_input, scenario_hash, scenario_input_hash, scenario_status,
+    scenarios_hash, script_sha, valid_scenario_slug, valid_script_name,
 };
 use clusia_core::functions::{FUNCTIONS_MAX, FunctionBrief};
 use clusia_core::printable::printable;
@@ -247,6 +247,7 @@ pub(super) struct Read {
     pub runner: Option<RunnerKind>,
     pub scenarios: Vec<ScenarioItem>,
     pub benches: Vec<BenchItem>,
+    pub loads: Vec<super::loads::LoadItem>,
     pub briefs: Vec<FunctionBrief>,
     pub record: TestsRecord,
 }
@@ -261,6 +262,7 @@ impl Read {
             runner: None,
             scenarios: Vec::new(),
             benches: Vec::new(),
+            loads: Vec::new(),
             briefs: Vec::new(),
             record: TestsRecord::default(),
         }
@@ -545,6 +547,12 @@ pub(super) async fn read(shared: &Arc<Shared>, pr: &PrRef) -> Read {
             read.benches.push(bench_item);
         }
     }
+    let load_ctx = super::loads::LoadCtx {
+        now: &now,
+        ports: super::loads::ports_of(&snap.recipe),
+        running: &running,
+    };
+    super::loads::list_loads(&mut read, &ctx.worktree, &load_ctx);
     read
 }
 
@@ -681,7 +689,15 @@ pub(super) fn check_seen(
                     )));
                 }
             },
-            ItemKind::Load => return Err(reviews::invalid_state(LOAD_LATER)),
+            ItemKind::Load => match view.loads.iter().find(|l| l.slug == item.id) {
+                Some(found) => &found.hash,
+                None => {
+                    return Err(reviews::invalid_state(format!(
+                        "No load test {} in {pr}",
+                        item.id
+                    )));
+                }
+            },
         },
     };
     if now == seen {

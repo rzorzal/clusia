@@ -107,7 +107,7 @@ pub(super) async fn run_text(
 }
 
 /// Each reason cut to 300 characters after `printable`.
-fn reasons_text(reasons: &[String]) -> String {
+pub(super) fn reasons_text(reasons: &[String]) -> String {
     reasons
         .iter()
         .map(|reason| printable(reason).chars().take(300).collect::<String>())
@@ -117,7 +117,7 @@ fn reasons_text(reasons: &[String]) -> String {
 
 /// Runs `job` in a task of its own, so a panic still ends the cockpit activity `id`, then tells
 /// the windows. `job` answers why the activity failed, if it did.
-fn spawn_activity(
+pub(super) fn spawn_activity(
     shared: &Arc<Shared>,
     pr: &PrRef,
     id: u64,
@@ -140,7 +140,7 @@ fn spawn_activity(
 }
 
 /// Sets what the cockpit activity `id` is doing.
-fn set_activity(shared: &Shared, pr: &PrRef, id: u64, what: String) {
+pub(super) fn set_activity(shared: &Shared, pr: &PrRef, id: u64, what: String) {
     shared.tests.with(pr, |entry| {
         if let Some(activity) = entry.activity.as_mut().filter(|a| a.id == id) {
             activity.cockpit = Some(CockpitActivity::Writing { what });
@@ -149,7 +149,7 @@ fn set_activity(shared: &Shared, pr: &PrRef, id: u64, what: String) {
 }
 
 /// The files the pull request changes, as the review caches know them.
-async fn changed_files(shared: &Shared, pr: &PrRef) -> Vec<String> {
+pub(super) async fn changed_files(shared: &Shared, pr: &PrRef) -> Vec<String> {
     shared
         .review_caches
         .get(pr)

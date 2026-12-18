@@ -21,6 +21,9 @@ mod lab;
 #[allow(dead_code)]
 mod load_gen;
 #[cfg(test)]
+mod load_lab;
+mod loads;
+#[cfg(test)]
 mod main_lab;
 mod main_tree;
 pub(crate) mod recipe_file;
@@ -63,6 +66,7 @@ pub(crate) use cases::{driver, functions, remove_case, reset_case, save_case};
 pub(crate) use cockpit_turn::{ask_copilot, write_bench, write_scenarios};
 pub(crate) use compare::run_cockpit;
 pub(crate) use endpoints::{fix_system, write_endpoints};
+pub(crate) use loads::{remove_load, reset_load, save_load, write_loads};
 pub(crate) use main_tree::{open_main, prepare_main, remove_main, sweep_main};
 pub(crate) use scenarios::{
     approve_scenario, cockpit, remove_scenario, reset_scenario, save_scenario, scenario_script,
@@ -101,6 +105,7 @@ pub(super) enum Doing {
     Cockpit,
     System,
     Endpoints,
+    Loads,
 }
 
 impl Doing {
@@ -118,6 +123,7 @@ impl Doing {
             Doing::Cockpit => "running the QA cockpit",
             Doing::System => "starting the system",
             Doing::Endpoints => "reading the endpoints",
+            Doing::Loads => "writing load tests",
         }
     }
 
@@ -136,7 +142,7 @@ impl Doing {
     pub(super) fn is_cockpit(self) -> bool {
         matches!(
             self,
-            Doing::Scenarios | Doing::Bench | Doing::Main | Doing::Cockpit
+            Doing::Scenarios | Doing::Bench | Doing::Main | Doing::Cockpit | Doing::Loads
         )
     }
 }

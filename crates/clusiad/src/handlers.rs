@@ -362,12 +362,12 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         Command::WriteBench { pr, function, ask } => {
             crate::tests::write_bench(shared, &pr, &function, ask).await
         }
-        Command::SaveLoad { .. }
-        | Command::ResetLoad { .. }
-        | Command::RemoveLoad { .. }
-        | Command::WriteLoads { .. } => {
-            crate::reviews::invalid_state(clusia_core::cockpit::LOAD_LATER)
+        Command::SaveLoad { pr, load, input } => {
+            crate::tests::save_load(shared, &pr, &load, input).await
         }
+        Command::ResetLoad { pr, load } => crate::tests::reset_load(shared, &pr, &load).await,
+        Command::RemoveLoad { pr, load } => crate::tests::remove_load(shared, &pr, &load).await,
+        Command::WriteLoads { pr, ask } => crate::tests::write_loads(shared, &pr, ask).await,
         Command::AskCopilot { pr, item, ask } => {
             crate::tests::ask_copilot(shared, &pr, item, ask).await
         }
