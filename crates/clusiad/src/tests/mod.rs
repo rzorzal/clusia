@@ -515,7 +515,8 @@ pub(crate) async fn check_engine(shared: &Arc<Shared>, pr: Option<PrRef>) -> Out
         return reviews::invalid_state(STOPPING);
     }
     let exec = shared.test_exec.as_ref();
-    let engine = engine::detect(exec, &env::host(shared)).await;
+    let host = env::host(shared);
+    let engine = engine::detect(exec, &host).await;
     let health = sandbox::health(exec, &shared.sandbox_exec_program).await;
     if let Some(pr) = pr
         && active(shared, &pr).is_ok()
@@ -526,12 +527,43 @@ pub(crate) async fn check_engine(shared: &Arc<Shared>, pr: Option<PrRef>) -> Out
         tell(shared, &pr).await;
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let mut note = env::note_for(engine.as_ref(), &health);
+    if note.is_none()
+        && let Some(engine) = engine.as_ref().filter(|e| e.running)
+    {
+        let capacity = engine::capacity(exec, &env::docker_for(engine, &host)).await;
+        let config = shared.config.read().await.tests.clone();
+        note = capacity_note(engine.kind, &config, cores.max(1), capacity);
+    }
     Outcome::Ok(Reply::TestEngine(TestEngineInfo {
         sandbox_ok: health.is_ok(),
-        note: env::note_for(engine.as_ref(), &health),
+        note,
         engine,
         cores: cores.max(1),
     }))
+}
+
+/// Says so when the config asks for more CPUs or memory than the engine has: runs are held
+/// to the engine's.
+fn capacity_note(
+    kind: clusia_core::tests::EngineKind,
+    config: &clusia_core::config::Tests,
+    cores: u32,
+    capacity: Option<engine::Capacity>,
+) -> Option<String> {
+    let capacity = capacity?;
+    let asked = (config.cpus_for(cores), config.memory_mb);
+    (capacity.cap(asked.0, asked.1) != asked).then(|| {
+        format!(
+            "{} has {} and {:.1} GiB of memory, so test runs take at most that.",
+            clusia_testrun::container::engine_name(kind),
+            match capacity.cpus {
+                1 => "1 CPU".to_string(),
+                n => format!("{n} CPUs"),
+            },
+            f64::from(capacity.memory_mb) / 1024.0
+        )
+    })
 }
 
 /// The review of `pr` when it is open with a worktree.

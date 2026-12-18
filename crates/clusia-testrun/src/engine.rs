@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use clusia_core::tests::{Engine, EngineKind};
 
+use crate::docker::Docker;
 use crate::exec::{CommandSpec, Exec, Output};
 
 /// Where `docker` is looked for after the `PATH`; `~` is the home.
@@ -180,6 +181,59 @@ pub async fn is_running(exec: &dyn Exec, engine: &Engine, host: &HostEnv) -> boo
     run(exec, Path::new(&engine.cli), host, info_args(engine.kind))
         .await
         .is_some()
+}
+
+/// The CPUs and memory of the engine's machine. On a Mac that is a VM, often smaller than the
+/// Mac: `docker run --cpus` above its CPU count is refused before the container exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub cpus: u32,
+    pub memory_mb: u32,
+}
+
+impl Capacity {
+    /// `cpus` and `memory_mb` held to what the engine has.
+    pub fn cap(self, cpus: u32, memory_mb: u32) -> (u32, u32) {
+        (
+            cpus.min(self.cpus).max(1),
+            memory_mb.min(self.memory_mb).max(1),
+        )
+    }
+}
+
+/// `cpus` and `memory_mb` held to `capacity`; unchanged when the engine did not say.
+pub fn capped(cpus: u32, memory_mb: u32, capacity: Option<Capacity>) -> (u32, u32) {
+    match capacity {
+        Some(capacity) => capacity.cap(cpus, memory_mb),
+        None => (cpus, memory_mb),
+    }
+}
+
+/// Reads the engine's CPUs and memory; `None` when it does not answer or the answer is not
+/// two positive numbers.
+pub async fn capacity(exec: &dyn Exec, docker: &Docker) -> Option<Capacity> {
+    let format = if is_podman(&docker.cli) {
+        "{{.Host.CPUs}} {{.Host.MemTotal}}"
+    } else {
+        "{{.NCPU}} {{.MemTotal}}"
+    };
+    let out = exec
+        .output(&docker.command(["info", "--format", format]), INFO_TIMEOUT)
+        .await
+        .ok()?;
+    if out.code != Some(0) || out.timed_out {
+        return None;
+    }
+    parse_capacity(&text(&out))
+}
+
+/// `<cpus> <memory bytes>`, as `capacity` asks for it.
+pub fn parse_capacity(answer: &str) -> Option<Capacity> {
+    let mut words = answer.split_whitespace();
+    let cpus: u32 = words.next()?.parse().ok()?;
+    let bytes: u64 = words.next()?.parse().ok()?;
+    let memory_mb = u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX);
+    (words.next().is_none() && cpus > 0 && memory_mb > 0).then_some(Capacity { cpus, memory_mb })
 }
 
 /// The socket path an endpoint names, with symlinks resolved: `/var/run/docker.sock` is a link
@@ -589,5 +643,99 @@ mod tests {
                 "{kind:?} {endpoint}"
             );
         }
+    }
+
+    fn docker_at(cli: &str) -> Docker {
+        Docker {
+            cli: PathBuf::from(cli),
+            env: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_capacity_is_read_from_docker_info() {
+        let fake = FakeExec::new();
+        fake.on(
+            "docker",
+            &["info", "--format", "{{.NCPU}} {{.MemTotal}}"],
+            FakeReply::ok("4 4113264640\n"),
+        );
+        let docker = docker_at("/opt/homebrew/bin/docker");
+        assert_eq!(
+            capacity(&fake, &docker).await,
+            Some(Capacity {
+                cpus: 4,
+                memory_mb: 3922
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn podman_is_asked_for_its_host() {
+        let fake = FakeExec::new();
+        fake.on(
+            "podman",
+            &["info", "--format", "{{.Host.CPUs}} {{.Host.MemTotal}}"],
+            FakeReply::ok("2 2147483648"),
+        );
+        let docker = docker_at("/opt/homebrew/bin/podman");
+        assert_eq!(
+            capacity(&fake, &docker).await,
+            Some(Capacity {
+                cpus: 2,
+                memory_mb: 2048
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_answer_has_no_capacity() {
+        let docker = docker_at("/opt/homebrew/bin/docker");
+        let fake = FakeExec::new();
+        assert_eq!(capacity(&fake, &docker).await, None, "no program");
+        fake.on(
+            "docker",
+            &["info"],
+            FakeReply::fail(1, "failed to connect to the docker API"),
+        );
+        assert_eq!(capacity(&fake, &docker).await, None, "stopped");
+    }
+
+    #[test]
+    fn only_two_positive_numbers_are_a_capacity() {
+        for answer in [
+            "",
+            "4",
+            "colima",
+            "four 4294967296",
+            "0 4294967296",
+            "4 1024",
+            "4 8 1",
+        ] {
+            assert_eq!(parse_capacity(answer), None, "{answer:?}");
+        }
+        assert_eq!(
+            parse_capacity(" 12  34359738368 \n"),
+            Some(Capacity {
+                cpus: 12,
+                memory_mb: 32768
+            })
+        );
+    }
+
+    #[test]
+    fn the_config_is_held_to_the_engine() {
+        let vm = Capacity {
+            cpus: 4,
+            memory_mb: 3922,
+        };
+        // Half of a 12-core Mac and the default 4096 MiB, on a VM of 4 CPUs and 3.8 GiB.
+        assert_eq!(capped(6, 4096, Some(vm)), (4, 3922));
+        assert_eq!(capped(2, 2048, Some(vm)), (2, 2048), "below it, as asked");
+        assert_eq!(
+            capped(6, 4096, None),
+            (6, 4096),
+            "an engine that did not say"
+        );
     }
 }
