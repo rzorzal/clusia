@@ -478,6 +478,9 @@ struct Job {
 
 /// The commits after `from_head`, as the prompt and the screen list them.
 async fn commit_lines(shared: &Shared, pr: &PrRef, from_head: &str) -> Vec<CommitLine> {
+    if pr.is_local() {
+        return local_commit_lines(shared, pr, from_head).await;
+    }
     let Ok(Some(gh)) = github_client(shared).await else {
         return Vec::new();
     };
@@ -493,6 +496,25 @@ async fn commit_lines(shared: &Shared, pr: &PrRef, from_head: &str) -> Vec<Commi
         .map(|c| CommitLine {
             sha: c.sha.chars().take(7).collect(),
             title: clusia_core::printable::printable_lines(c.message.lines().next().unwrap_or("")),
+        })
+        .collect()
+}
+
+/// The commits of a local review's branch after `from_head`, read from its repository.
+async fn local_commit_lines(shared: &Shared, pr: &PrRef, from_head: &str) -> Vec<CommitLine> {
+    let Ok(branch) = crate::local::read(shared, pr).await else {
+        return Vec::new();
+    };
+    let Ok(commits) =
+        clusia_git::commits_between(&branch.repo, from_head, &branch.detail.head_sha).await
+    else {
+        return Vec::new();
+    };
+    commits
+        .iter()
+        .map(|c| CommitLine {
+            sha: c.sha.chars().take(7).collect(),
+            title: clusia_core::printable::printable_lines(&c.subject),
         })
         .collect()
 }

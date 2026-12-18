@@ -101,7 +101,13 @@ pub async fn run(
         Command::Sync => sync(paths, home).await,
         Command::Auth(cmd) => auth(paths, home, cmd).await,
         Command::Worktree { pr } => worktree(paths, home, &pr).await,
-        Command::Open { pr } => review::open(paths, home, &pr).await,
+        Command::Open { pr, branch, base } => match branch {
+            Some(branch) => {
+                review::open_local(paths, home, pr.as_deref(), &branch, base.as_deref()).await
+            }
+            None => review::open(paths, home, pr.as_deref().unwrap_or_default()).await,
+        },
+        Command::Branches { path } => crate::branches::branches(paths, home, path.as_deref()).await,
         Command::Review(cmd) => review::run(paths, home, cmd).await,
         Command::Activity => review::activity(paths, home).await,
         Command::Ask { pr, text } => agent::ask(paths, home, &pr, &text, json).await,

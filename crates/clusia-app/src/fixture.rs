@@ -366,6 +366,72 @@ pub fn demo_profile(login: &str) -> Option<clusia_core::Profile> {
     })
 }
 
+/// The branches of the demo repository at `path`, as the daemon lists them for the palette:
+/// the checkout on `main`, a branch in a linked worktree beside it, the rest by last commit.
+pub fn demo_branches(path: &str, now: i64) -> clusia_core::LocalBranches {
+    let repo = path.trim_end_matches('/').to_string();
+    let beside = |name: &str| match repo.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{name}"),
+        None => name.to_string(),
+    };
+    let branch =
+        |name: &str, hours: i64, subject: &str, ahead: u32, behind: u32| clusia_core::LocalBranch {
+            name: name.into(),
+            sha: format!("{:0>40}", hours),
+            committed: now - hours * 3600,
+            subject: subject.into(),
+            worktree: None,
+            main_checkout: false,
+            clusia: false,
+            current: false,
+            ahead: Some(ahead),
+            behind: Some(behind),
+        };
+    let mut main = branch(
+        "main",
+        5,
+        "Merge pull request #41 from octo/fix-cache",
+        0,
+        0,
+    );
+    main.current = true;
+    main.main_checkout = true;
+    main.worktree = Some(repo.clone());
+    let mut login = branch(
+        "feature/login",
+        2,
+        "feat: keep the session across restarts",
+        3,
+        1,
+    );
+    login.worktree = Some(beside("widgets-login"));
+    let mut hotfix = branch(
+        "hotfix/2.4.1",
+        30,
+        "fix: the cache key ignores the locale",
+        1,
+        6,
+    );
+    hotfix.worktree = Some(beside("widgets-hotfix"));
+    let all = vec![
+        main,
+        login,
+        hotfix,
+        branch("feature/search", 20, "feat: search widgets by tag", 7, 2),
+        branch("chore/deps", 74, "chore: bump serde to 1.0.229", 1, 12),
+        branch(
+            "spike/new-renderer",
+            400,
+            "wip: try a retained renderer",
+            14,
+            58,
+        ),
+    ];
+    let mut list = clusia_core::LocalBranches::listed(repo, Some("main".into()), all, 200);
+    list.left_out = 9;
+    list
+}
+
 /// The review every demo scene shows (mockup `Review.png`).
 pub fn demo_pr() -> PrRef {
     PrRef::new("rzorzal", "clusia", 123).expect("valid demo ref")

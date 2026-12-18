@@ -602,6 +602,88 @@ mod review_flow {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[test]
+    fn open_branch_reviews_a_local_branch_without_github() {
+        let h = Home::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("widgets");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("lib.rs"), "fn a() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        git(&repo, &["checkout", "-qb", "feature/login"]);
+        std::fs::write(repo.join("lib.rs"), "fn a() {}\nfn login() {}\n").unwrap();
+        git(&repo, &["commit", "-qam", "feat: log in"]);
+        git(&repo, &["checkout", "-q", "main"]);
+
+        let repo_arg = repo.to_str().unwrap();
+        let o = h.clusia(&["open", "--branch", "feature/login", repo_arg]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let out = stdout(&o);
+        assert!(
+            out.starts_with("_local/widgets#1000000001 · feat: log in (@T)"),
+            "{out}"
+        );
+        assert!(out.contains("+1 −0 · 1 file · you are reviewing"), "{out}");
+        assert!(
+            out.contains("local branch feature/login against main: nothing is published to GitHub"),
+            "{out}"
+        );
+        assert!(
+            stderr(&o).contains("_local/widgets#1000000001 · feature/login compared with main"),
+            "{}",
+            stderr(&o)
+        );
+
+        let o = h.clusia(&[
+            "review",
+            "publish",
+            "_local/widgets#1000000001",
+            "--verdict",
+            "approve",
+        ]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("nothing is published to GitHub"),
+            "{}",
+            stderr(&o)
+        );
+
+        let o = h.clusia(&["open", "--branch", "nope", repo_arg]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("no branch named \"nope\""),
+            "{}",
+            stderr(&o)
+        );
+        let o = h.clusia(&["open", "--base", "main", "acme/widgets#7"]);
+        assert_eq!(o.status.code(), Some(2), "--base needs --branch");
+
+        let o = h.clusia(&["branches", repo_arg]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let out = stdout(&o);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].ends_with("widgets · compared with main"), "{out}");
+        assert!(lines[1].starts_with("* main  "), "{out}");
+        assert!(lines[2].starts_with("  feature/login  "), "{out}");
+        assert!(lines[2].contains("↑1 ↓0 · feat: log in"), "{out}");
+        let o = h.clusia(&["--json", "branches", repo_arg]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        assert_eq!(v["base"], "main");
+        assert_eq!(v["branches"][0]["name"], "main");
+        assert_eq!(v["branches"][0]["current"], true);
+        assert_eq!(v["branches"][1]["ahead"], 1);
+        let o = h.clusia(&["branches", tmp.path().to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            stderr(&o).contains("is not inside a git repository"),
+            "{}",
+            stderr(&o)
+        );
+    }
+
     /// origin.git with main, plus PR #7 whose feature.txt is "one\ntwo\nthree\n". Returns (origin, base, head).
     fn origin(root: &Path) -> (PathBuf, String, String) {
         let origin = root.join("origin.git");

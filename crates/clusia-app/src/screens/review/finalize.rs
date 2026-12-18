@@ -176,6 +176,13 @@ fn full_place(path: Option<&str>, line: Option<u32>) -> Option<String> {
     }
 }
 
+/// The Finalize note of a local review: there is no pull request to send it to.
+pub const LOCAL_NOTE: &str =
+    "This is a local review of a branch: nothing goes to GitHub. Save it for later or discard it.";
+
+/// Why Publish is off for a local review.
+pub const LOCAL_BLOCKED: &str = "A local branch has no pull request — publishing is off";
+
 pub fn finalize_view(ready: &Ready, form: &FinalizeForm) -> FinalizeView {
     let view = &ready.view;
     let items: Vec<FinalizeItem> = view
@@ -261,8 +268,11 @@ pub fn finalize_view(ready: &Ready, form: &FinalizeForm) -> FinalizeView {
         }
     })
     .collect();
+    let local = view.review.pr.is_local();
     let blocked = if form.busy {
         Some("Publishing…")
+    } else if local {
+        Some(LOCAL_BLOCKED)
     } else if view.pr.merged {
         Some("This pull request is merged — publishing is off")
     } else if view.pr.closed {
@@ -284,7 +294,11 @@ pub fn finalize_view(ready: &Ready, form: &FinalizeForm) -> FinalizeView {
             view.review.pr.number,
             view.pr.summary.title
         ),
-        note: "Everything below goes to GitHub as one review. You can still edit any comment.",
+        note: if local {
+            LOCAL_NOTE
+        } else {
+            "Everything below goes to GitHub as one review. You can still edit any comment."
+        },
         items,
         warning,
         suggestions: view
@@ -1213,6 +1227,26 @@ mod tests {
 
     fn form(app: &App) -> FinalizeForm {
         testing::tab(app, &fixture::demo_pr()).ui.finalize
+    }
+
+    #[test]
+    fn a_local_review_never_offers_publish() {
+        let mut r = ready();
+        let local: PrRef = "_local/widgets#1000000001".parse().unwrap();
+        r.view.review.pr = local;
+        r.view
+            .review
+            .draft
+            .items
+            .retain(|i| !matches!(i.status, ItemStatus::Obsolete { .. }));
+        let form = FinalizeForm {
+            verdict: Some(Verdict::Comment),
+            ..FinalizeForm::default()
+        };
+        let v = finalize_view(&r, &form);
+        assert_eq!(v.blocked, Some(LOCAL_BLOCKED), "even with a verdict");
+        assert_eq!(v.note, LOCAL_NOTE);
+        assert!(!v.cached, "Save and Discard stay");
     }
 
     #[test]

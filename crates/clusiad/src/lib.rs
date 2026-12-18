@@ -18,6 +18,7 @@ mod handlers;
 mod hidden;
 mod holds;
 mod inbox;
+mod local;
 mod lock;
 mod login;
 mod media;

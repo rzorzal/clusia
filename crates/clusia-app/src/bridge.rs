@@ -101,6 +101,18 @@ pub enum Ask {
     },
     /// After `Tell::Lost`: connect again.
     Reconnect,
+    /// Name a local branch for review (`AddLocalReview`), then show it: `Show` with its review,
+    /// or a warning saying why not.
+    OpenLocal {
+        path: String,
+        branch: String,
+        base: Option<String>,
+    },
+    /// The local branches of the repository at `path` (`ListLocalBranches`), answered by
+    /// `Tell::Branches`.
+    ListBranches {
+        path: String,
+    },
     /// Worker connection: the cache first (`OpenedFromCache`), then `OpenReview` and
     /// `GetWhatsNew` (`Opened` or `OpenFailed`).
     OpenReview(PrRef),
@@ -1441,6 +1453,8 @@ pub enum Tell {
         key: String,
         message: String,
     },
+    /// The answer to `Ask::ListBranches`.
+    Branches(RepoBranches),
     /// A one-off outcome, shown as a toast.
     Notice {
         text: String,
@@ -1743,6 +1757,10 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
                 id: id.clone(),
             }));
         }
+        Ask::ListBranches { path } => teller.send(Tell::Branches(RepoBranches {
+            path: path.clone(),
+            result: Err("Not connected to clusiad".into()),
+        })),
         // The checks and the diagrams are read again after a reconnect: no toast for a read.
         Ask::GetChecks(_)
         | Ask::GetHiddenComments(_)
@@ -1753,7 +1771,7 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
         | Ask::GetStoryVersion { .. }
         | Ask::GetCalls { .. }
         | Ask::FindFunction { .. } => {}
-        Ask::WriteStory(_) | Ask::RewriteStory(_) | Ask::StopStory(_) => {
+        Ask::WriteStory(_) | Ask::RewriteStory(_) | Ask::StopStory(_) | Ask::OpenLocal { .. } => {
             teller.send(Tell::Notice {
                 text: "Not connected to clusiad — not sent".into(),
                 warning: true,
@@ -2328,6 +2346,34 @@ async fn answer(
         }
         Ask::OpenInEditor { path, line } => {
             notify(client, teller, Command::OpenInEditor { path, line }, "").await?;
+        }
+        Ask::OpenLocal { path, branch, base } => {
+            match client
+                .request(Command::AddLocalReview { path, branch, base })
+                .await
+            {
+                Ok(Reply::Local(entry)) => {
+                    teller.send(Tell::Show(WindowTarget::Review { pr: entry.pr }));
+                }
+                Ok(_) => {}
+                Err(ClientError::Server(e)) => teller.send(Tell::Notice {
+                    text: e.message,
+                    warning: true,
+                }),
+                Err(e) => return Err(lost(e)),
+            }
+        }
+        Ask::ListBranches { path } => {
+            let result = match client
+                .request(Command::ListLocalBranches { path: path.clone() })
+                .await
+            {
+                Ok(Reply::Branches(list)) => Ok(list),
+                Ok(_) => Err("The daemon answered something else".to_string()),
+                Err(ClientError::Server(e)) => Err(e.message),
+                Err(e) => return Err(lost(e)),
+            };
+            teller.send(Tell::Branches(RepoBranches { path, result }));
         }
         Ask::Reconnect => {}
         ask if on_worker(&ask) => {
@@ -4109,6 +4155,15 @@ pub struct Model {
     /// The daemon's last refusal per config key, shown next to that field.
     pub rejected: HashMap<String, String>,
     pub probe: ProbeState,
+    /// The last branch list read for the `+` palette.
+    pub branches: Option<RepoBranches>,
+}
+
+/// The local branches of the repository at `path` as typed, or why they could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoBranches {
+    pub path: String,
+    pub result: Result<clusia_core::LocalBranches, String>,
 }
 
 /// Where UI actions go: the bridge in live mode, `recorded` otherwise (demo mode, tests).
@@ -4391,6 +4446,7 @@ pub(crate) fn pump(
             Tell::Quit => {
                 exit.write(AppExit::Success);
             }
+            Tell::Branches(branches) => model.branches = Some(branches),
             Tell::Restored(tabs) => {
                 restored.write(TabsRestored(tabs));
             }
@@ -4559,6 +4615,16 @@ pub(crate) fn demo_answers(
             Ask::SetGiphyKey(_) => model.snapshot.giphy_key = GiphyKey::Set,
             Ask::ClearGiphyKey => model.snapshot.giphy_key = GiphyKey::Missing,
             Ask::OpenReview(pr) => tells.extend(demo_open(pr, now)),
+            Ask::OpenLocal { .. } => tells.push(Tell::Notice {
+                text: DEMO_NOT_SENT.into(),
+                warning: true,
+            }),
+            Ask::ListBranches { path } => {
+                model.branches = Some(RepoBranches {
+                    result: Ok(fixture::demo_branches(&path, now)),
+                    path,
+                });
+            }
             Ask::LoadConversation(pr) if pr == fixture::demo_pr() => {
                 if let Some(conversation) = fixture::demo_review(now).0.conversation {
                     tells.push(Tell::Conversation { pr, conversation });

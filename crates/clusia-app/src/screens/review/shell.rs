@@ -306,9 +306,15 @@ pub fn header_view(view: &ReviewView) -> HeaderView {
         "pending" => Some(("• Checks running".to_string(), Tone::Neutral)),
         _ => None,
     });
+    // A local review is named by its repository and branch; its number is only a key.
+    let (repo, number) = if s.pr.is_local() {
+        (format!("{} · local branch", s.pr.repo), String::new())
+    } else {
+        (s.pr.slug(), format!("#{}", s.pr.number))
+    };
     HeaderView {
-        repo: s.pr.slug(),
-        number: format!("#{}", s.pr.number),
+        repo,
+        number,
         title: s.title.clone(),
         author: s.author.clone(),
         author_lead,
@@ -439,7 +445,7 @@ pub fn shell_view(
     };
     let view = &ready.view;
     let mut header = header_view(view);
-    if header.url.is_empty() {
+    if header.url.is_empty() && !view.pr.summary.pr.is_local() {
         let pr = &view.pr.summary.pr;
         header.url = format!(
             "https://{}/{}/{}/pull/{}",
@@ -967,11 +973,14 @@ pub fn header_block(p: &mut ChildSpawnerCommands, fonts: &UiFonts, pr: &PrRef, h
                 row.spawn(disabled_button(fonts, "Open in editor"));
             }
         }
-        row.spawn((
-            button(fonts, "View on GitHub", Variant::Secondary),
-            ViewOnGitHubButton(pr.clone()),
-            observe(on_view_on_github),
-        ));
+        // A local review has no page on GitHub.
+        if !pr.is_local() {
+            row.spawn((
+                button(fonts, "View on GitHub", Variant::Secondary),
+                ViewOnGitHubButton(pr.clone()),
+                observe(on_view_on_github),
+            ));
+        }
     });
 }
 
@@ -2070,6 +2079,23 @@ mod tests {
             created_at: NOW,
             thread,
         }
+    }
+
+    #[test]
+    fn a_local_review_is_named_by_its_branch_and_has_no_github_link() {
+        let mut tab = ready_tab();
+        let local: PrRef = "_local/widgets#1000000001".parse().unwrap();
+        if let Phase::Ready(r) = &mut tab.phase {
+            r.view.pr.summary.pr = local.clone();
+            r.view.pr.summary.url = String::new();
+            r.view.review.pr = local;
+        }
+        let h = view_of(&tab, &Connection::Live).header;
+        assert_eq!(
+            (h.repo.as_str(), h.number.as_str()),
+            ("widgets · local branch", "")
+        );
+        assert_eq!(h.url, "", "no made-up GitHub address");
     }
 
     #[test]

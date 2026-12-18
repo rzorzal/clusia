@@ -83,7 +83,7 @@ pub(crate) fn announce(shared: &Shared, review: &Review) {
     crate::agent::refresh_review_md(shared, review);
 }
 
-fn step(
+pub(crate) fn step(
     shared: &Shared,
     pr: &PrRef,
     step: LoadStepKind,
@@ -106,6 +106,12 @@ pub(crate) fn invalid_state(message: impl Into<String>) -> Outcome {
 }
 
 pub(crate) async fn open(shared: &Arc<Shared>, client: &str, pr: &PrRef) -> Outcome {
+    if pr.is_local() {
+        return match crate::local::open(shared, pr).await {
+            Ok((opened, detail)) => finish_open(shared, client, pr, None, opened, detail).await,
+            Err(out) => out,
+        };
+    }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),
@@ -157,6 +163,20 @@ pub(crate) async fn open(shared: &Arc<Shared>, client: &str, pr: &PrRef) -> Outc
             Err(out) => return out,
         },
     };
+    finish_open(shared, client, pr, Some(&gh), opened, detail).await
+}
+
+/// Everything an open does once it has the checkout and the pull request: the stored review is
+/// created or reopened, moved to the new head, saved, and handed to the agent and the checks.
+/// `gh` is `None` for a local review, which has nothing on GitHub to ask.
+async fn finish_open(
+    shared: &Arc<Shared>,
+    client: &str,
+    pr: &PrRef,
+    gh: Option<&GitHub>,
+    opened: Opened,
+    detail: PrDetail,
+) -> Outcome {
     let Opened {
         worktree,
         repo,
@@ -187,15 +207,16 @@ pub(crate) async fn open(shared: &Arc<Shared>, client: &str, pr: &PrRef) -> Outc
     };
     // A publish that never got its answer may have reached GitHub: ask before reopening, so the
     // same review is never posted twice.
-    let stored = match stored {
-        Some(mut r) if r.state == clusia_core::ReviewState::Publishing => {
-            match crate::publish::settle_interrupted(shared, &gh, client, &mut r).await {
+    // A local review is never published, so it has nothing on GitHub to settle.
+    let stored = match (stored, gh) {
+        (Some(mut r), Some(gh)) if r.state == clusia_core::ReviewState::Publishing => {
+            match crate::publish::settle_interrupted(shared, gh, client, &mut r).await {
                 Ok(true) => None,
                 Ok(false) => Some(r),
                 Err(out) => return out,
             }
         }
-        other => other,
+        (other, _) => other,
     };
     let mut review = match stored {
         Some(r) if !r.state.is_terminal() => r,
@@ -313,17 +334,17 @@ pub(crate) async fn open(shared: &Arc<Shared>, client: &str, pr: &PrRef) -> Outc
 }
 
 /// What an open needs from the checkout and from GitHub, however it got them.
-struct Opened {
-    worktree: String,
-    repo: PathBuf,
-    files: Arc<Vec<FileDiff>>,
-    conversation: PrConversation,
-    checks: Option<ChecksSummary>,
+pub(crate) struct Opened {
+    pub(crate) worktree: String,
+    pub(crate) repo: PathBuf,
+    pub(crate) files: Arc<Vec<FileDiff>>,
+    pub(crate) conversation: PrConversation,
+    pub(crate) checks: Option<ChecksSummary>,
     /// What `checks` counts, by name.
-    check_runs: Vec<CheckRun>,
-    viewer: Option<String>,
+    pub(crate) check_runs: Vec<CheckRun>,
+    pub(crate) viewer: Option<String>,
     /// The cache was already written, next to a worktree verified under the worktree lock.
-    cache_saved: bool,
+    pub(crate) cache_saved: bool,
 }
 
 /// The open that skips git and the file list: the cached copy still describes this very pull
@@ -658,6 +679,9 @@ pub(crate) async fn files_for(
         && cached_head == head
     {
         return Ok(files.clone());
+    }
+    if pr.is_local() {
+        return crate::local::files_at(shared, pr, head).await;
     }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
@@ -1025,6 +1049,9 @@ pub(crate) async fn list(shared: &Shared) -> Outcome {
 }
 
 pub(crate) async fn diff(shared: &Shared, pr: &PrRef) -> Outcome {
+    if pr.is_local() {
+        return crate::local::diff(shared, pr).await;
+    }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),
@@ -1048,6 +1075,10 @@ pub(crate) async fn diff(shared: &Shared, pr: &PrRef) -> Outcome {
 }
 
 pub(crate) async fn conversation(shared: &Shared, pr: &PrRef) -> Outcome {
+    // A local review has nobody else's comments: only the reviewer's own draft.
+    if pr.is_local() {
+        return Outcome::Ok(Reply::Conversation(PrConversation::default()));
+    }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),

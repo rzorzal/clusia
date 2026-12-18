@@ -337,6 +337,9 @@ async fn resolve_threads(
     (unresolved, last_error)
 }
 
+/// Why a local review is never published.
+pub(crate) const LOCAL_NOT_PUBLISHED: &str = "This is a local review of a branch: it has no pull request, so nothing is published to GitHub. Save it for later or discard it";
+
 pub(crate) async fn publish(
     shared: &Shared,
     client: &str,
@@ -344,6 +347,9 @@ pub(crate) async fn publish(
     verdict: Verdict,
     summary: &str,
 ) -> Outcome {
+    if pr.is_local() {
+        return crate::reviews::invalid_state(LOCAL_NOT_PUBLISHED);
+    }
     let gh = match github_client(shared).await {
         Ok(Some(gh)) => gh,
         Ok(None) => return no_token(),

@@ -1872,7 +1872,7 @@ mod tests {
         let palette = || Palette {
             open: true,
             query: "rzorzal/site#12".into(),
-            cursor: 0,
+            ..Palette::default()
         };
         let mut app = open();
         *app.world_mut().resource_mut::<Palette>() = palette();
