@@ -22,8 +22,8 @@ pub mod testkit;
 pub use agent::{Agent, version_at_least};
 pub use check_blocks::extract_check_blocks;
 pub use cockpit_blocks::{
-    BENCH_BLOCKS_MAX, BENCH_INFO, CockpitBlocks, SCENARIO_BLOCKS_MAX, SCENARIO_INFO,
-    SUGGESTION_INFO, extract_cockpit_blocks,
+    BENCH_BLOCKS_MAX, BENCH_INFO, CockpitBlocks, LOAD_INFO, SCENARIO_BLOCKS_MAX, SCENARIO_INFO,
+    SUGGESTION_INFO, extract_cockpit_blocks, extract_load_blocks,
 };
 pub use codex_command::{CodexServerSpec, codex_server_command};
 pub use command::{BridgeSpec, ClaudeCode, ROLE_PROMPT, SessionArg, TurnSpec};

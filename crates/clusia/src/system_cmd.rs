@@ -165,7 +165,10 @@ async fn system_of(
     match stop
         .ask(
             client,
-            Request::GetSystem { pr: pr.clone() },
+            Request::GetSystem {
+                pr: pr.clone(),
+                side: RunSide::Pr,
+            },
             false,
             "reading the system",
         )

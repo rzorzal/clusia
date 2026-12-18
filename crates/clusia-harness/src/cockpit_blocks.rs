@@ -1,9 +1,11 @@
 //! Finds the scenario, benchmark and suggestion blocks in the answer of a QA cockpit turn.
 
 use clusia_core::cockpit::SUGGESTIONS_MAX;
+use clusia_core::load::LOADS_MAX;
 use serde_json::Value;
 
 pub use clusia_core::cockpit::{BENCH_INFO, SCENARIO_INFO, SUGGESTION_INFO};
+pub use clusia_core::load::LOAD_INFO;
 
 use crate::fenced::fenced_blocks;
 
@@ -48,6 +50,20 @@ pub fn extract_cockpit_blocks(text: &str) -> CockpitBlocks {
         }
     }
     out
+}
+
+/// What the answer of a load turn holds: the `clusia-load` objects, at most `LOADS_MAX`, and
+/// how many blocks could not be used.
+pub fn extract_load_blocks(text: &str) -> (Vec<Value>, u32) {
+    let (_, blocks) = fenced_blocks(text, &[LOAD_INFO]);
+    let (mut loads, mut unreadable) = (Vec::new(), 0);
+    for (_, body) in blocks {
+        match serde_json::from_str::<Value>(&body) {
+            Ok(value) if value.is_object() && loads.len() < LOADS_MAX => loads.push(value),
+            _ => unreadable += 1,
+        }
+    }
+    (loads, unreadable)
 }
 
 #[cfg(test)]
@@ -130,5 +146,22 @@ mod tests {
         let none = extract_cockpit_blocks("Plain text only.");
         assert_eq!(none.text, "Plain text only.");
         assert_eq!(none.unreadable, 0);
+    }
+
+    #[test]
+    fn load_blocks_are_kept_up_to_the_cap() {
+        let mut answer = String::from("Two load tests.\n```clusia-load\nnot json\n```\n");
+        for n in 0..LOADS_MAX + 2 {
+            answer.push_str(&format!(
+                "```clusia-load\n{}\n```\n",
+                json!({"endpoint": "GET /a", "title": format!("t{n}")})
+            ));
+        }
+        answer.push_str(&scenario_block(scenario("ignored")));
+        let (loads, unreadable) = extract_load_blocks(&answer);
+        assert_eq!(loads.len(), LOADS_MAX);
+        assert_eq!(loads[0]["title"], "t0");
+        assert_eq!(unreadable, 3);
+        assert_eq!(LOAD_INFO, "clusia-load");
     }
 }

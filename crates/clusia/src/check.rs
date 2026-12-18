@@ -247,7 +247,8 @@ fn kind_of(origin: TurnOrigin) -> Option<CheckKind> {
         | TurnOrigin::Scenarios
         | TurnOrigin::Bench
         | TurnOrigin::Copilot
-        | TurnOrigin::System => None,
+        | TurnOrigin::System
+        | TurnOrigin::Load => None,
         TurnOrigin::Security => Some(CheckKind::Security),
         TurnOrigin::Audit => Some(CheckKind::Audit),
     }

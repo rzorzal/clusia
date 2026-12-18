@@ -133,6 +133,7 @@ async fn the_system_is_served_through_the_wire() {
     let Ok(Reply::System(view)) = client
         .request(Command::GetSystem {
             pr: pr("acme/widgets#7"),
+            side: clusia_core::cockpit::RunSide::Pr,
         })
         .await
     else {

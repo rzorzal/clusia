@@ -297,7 +297,12 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
             crate::tests::run_cases(shared, &pr, scope, seen).await
         }
         Command::GetCockpit { pr } => crate::tests::cockpit(shared, &pr).await,
-        Command::GetSystem { pr } => crate::tests::system(shared, &pr).await,
+        Command::GetSystem { pr, side } => match side {
+            clusia_core::cockpit::RunSide::Pr => crate::tests::system(shared, &pr).await,
+            clusia_core::cockpit::RunSide::Main => {
+                crate::reviews::invalid_state(clusia_core::system::MAIN_SYSTEM_LATER)
+            }
+        },
         Command::StartSystem {
             pr,
             side,
@@ -356,6 +361,12 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         }
         Command::WriteBench { pr, function, ask } => {
             crate::tests::write_bench(shared, &pr, &function, ask).await
+        }
+        Command::SaveLoad { .. }
+        | Command::ResetLoad { .. }
+        | Command::RemoveLoad { .. }
+        | Command::WriteLoads { .. } => {
+            crate::reviews::invalid_state(clusia_core::cockpit::LOAD_LATER)
         }
         Command::AskCopilot { pr, item, ask } => {
             crate::tests::ask_copilot(shared, &pr, item, ask).await

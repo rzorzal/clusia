@@ -15,6 +15,7 @@ pub mod hidden;
 pub mod hunks;
 pub mod keywords;
 pub mod launch_agent;
+pub mod load;
 pub mod logging;
 pub mod media;
 pub mod notify;

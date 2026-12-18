@@ -3631,7 +3631,10 @@ fn system_command(ask: Ask) -> Option<(Command, PrRef, SystemAskKind, Option<Str
     let side = RunSide::Pr;
     Some(match ask {
         Ask::GetSystem(pr) => (
-            Command::GetSystem { pr: pr.clone() },
+            Command::GetSystem {
+                pr: pr.clone(),
+                side,
+            },
             pr,
             SystemAskKind::Load,
             None,
@@ -9000,7 +9003,10 @@ mod tests {
         let side = RunSide::Pr;
         let want = [
             (
-                Command::GetSystem { pr: pr.clone() },
+                Command::GetSystem {
+                    pr: pr.clone(),
+                    side,
+                },
                 SystemAskKind::Load,
                 None,
             ),

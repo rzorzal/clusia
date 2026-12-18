@@ -303,7 +303,13 @@ pub enum Metric {
     Duration,
     P50,
     P95,
+    /// Shown for load, never part of a verdict.
+    P99,
     CallsPerSec,
+    /// Thousandths of a request a second.
+    RequestsPerSec,
+    /// Hundredths of a percent of the requests that failed: 0 to 10 000.
+    ErrorRate,
     PeakMemory,
     AvgCpu,
 }
@@ -668,6 +674,9 @@ pub struct CockpitView {
     pub runner: Option<RunnerKind>,
     pub scenarios: Vec<ScenarioView>,
     pub benches: Vec<BenchView>,
+    /// The load tests. Not part of `hash`.
+    #[serde(default)]
+    pub loads: Vec<crate::load::LoadView>,
     pub main: MainView,
     pub activity: Option<CockpitActivity>,
     pub copilot: CopilotView,
@@ -688,6 +697,7 @@ impl CockpitView {
             runner: None,
             scenarios: Vec::new(),
             benches: Vec::new(),
+            loads: Vec::new(),
             main: MainView {
                 phase: MainPhase::NotCreated,
                 base: None,
@@ -786,11 +796,14 @@ pub struct CopilotPromptContext {
 
 impl Metric {
     /// Every metric, in the order rows, verdicts and sorted sets list them.
-    pub const ALL: [Metric; 6] = [
+    pub const ALL: [Metric; 9] = [
         Metric::Duration,
         Metric::P50,
         Metric::P95,
+        Metric::P99,
         Metric::CallsPerSec,
+        Metric::RequestsPerSec,
+        Metric::ErrorRate,
         Metric::PeakMemory,
         Metric::AvgCpu,
     ];
@@ -801,7 +814,10 @@ impl Metric {
             Metric::Duration => "duration",
             Metric::P50 => "p50",
             Metric::P95 => "p95",
+            Metric::P99 => "p99",
             Metric::CallsPerSec => "calls/s",
+            Metric::RequestsPerSec => "req/s",
+            Metric::ErrorRate => "errors",
             Metric::PeakMemory => "memory",
             Metric::AvgCpu => "CPU",
         }
@@ -813,7 +829,10 @@ impl Metric {
             Metric::Duration => "Duration",
             Metric::P50 => "Latency p50",
             Metric::P95 => "Latency p95",
+            Metric::P99 => "Latency p99",
             Metric::CallsPerSec => "Calls / s",
+            Metric::RequestsPerSec => "Requests / s",
+            Metric::ErrorRate => "Errors",
             Metric::PeakMemory => "Peak memory",
             Metric::AvgCpu => "CPU (avg)",
         }
@@ -821,7 +840,7 @@ impl Metric {
 
     /// Whether a larger number is the better one: only a rate is.
     pub fn higher_is_better(self) -> bool {
-        self == Metric::CallsPerSec
+        matches!(self, Metric::CallsPerSec | Metric::RequestsPerSec)
     }
 }
 
@@ -1042,7 +1061,7 @@ fn hex_of(bytes: &[u8]) -> String {
 }
 
 /// Serializing these types cannot fail; an error would hash the empty input.
-fn hash_json(value: &impl Serialize) -> String {
+pub(crate) fn hash_json(value: &impl Serialize) -> String {
     hex_of(&serde_json::to_vec(value).unwrap_or_default())
 }
 
@@ -1405,7 +1424,7 @@ pub fn metric_value_text(m: Metric, v: u64) -> String {
     match m {
         Metric::Duration if v < 1000 => format!("{v} ms"),
         Metric::Duration => format!("{} s", one_decimal(v, 1000)),
-        Metric::P50 | Metric::P95 => match v {
+        Metric::P50 | Metric::P95 | Metric::P99 => match v {
             0..1_000 => format!("{v} ns"),
             // A unit ends where its one-decimal rounding would reach the next unit's 1000.
             1_000..999_950 => format!("{} µs", one_decimal(v, 1_000)),
@@ -1417,6 +1436,12 @@ pub fn metric_value_text(m: Metric, v: u64) -> String {
         },
         Metric::CallsPerSec if v < 99_950 => format!("{} calls/s", one_decimal(v, 1000)),
         Metric::CallsPerSec => format!("{} calls/s", v.saturating_add(500) / 1000),
+        Metric::RequestsPerSec if v < 99_950 => format!("{} req/s", one_decimal(v, 1000)),
+        Metric::RequestsPerSec => format!("{} req/s", v.saturating_add(500) / 1000),
+        Metric::ErrorRate => {
+            let v = v.min(10_000);
+            format!("{}.{:02}%", v / 100, v % 100)
+        }
         Metric::PeakMemory => format!("{} MB", one_decimal(v, 1024)),
         Metric::AvgCpu => format!("{}%", v.saturating_add(5) / 10),
     }
@@ -1457,7 +1482,7 @@ fn row_text(row: &MetricRow, suffix: &str) -> String {
 
 /// The verdict as a status line: the row that moved most, or a stop. `None` when the verdict has
 /// no short form.
-fn short_form(view: &ComparisonView) -> Option<String> {
+pub(crate) fn short_form(view: &ComparisonView) -> Option<String> {
     let biggest = |metrics: &[Metric]| -> Option<&MetricRow> {
         view.rows
             .iter()
@@ -1626,7 +1651,7 @@ struct RawScenario {
 }
 
 /// An input name: a lowercase letter, then lowercase letters, digits and `_`, 32 at most.
-fn valid_input_name(name: &str) -> bool {
+pub(crate) fn valid_input_name(name: &str) -> bool {
     let b = name.as_bytes();
     (1..=32).contains(&b.len())
         && b[0].is_ascii_lowercase()
@@ -1746,6 +1771,21 @@ impl ScenarioBlock {
             timeout_secs: raw.timeout_secs,
         })
     }
+}
+
+/// Every problem of a list of inputs, as a block's check lists them.
+pub(crate) fn check_input_list(inputs: &[Input], bad: &mut Vec<String>) {
+    let raw: Vec<RawInput> = inputs
+        .iter()
+        .map(|i| RawInput {
+            name: i.name.clone(),
+            label: i.label.clone(),
+            kind: i.kind,
+            choices: i.choices.clone(),
+            default: i.default.clone(),
+        })
+        .collect();
+    check_inputs(&raw, bad);
 }
 
 fn check_inputs(inputs: &[RawInput], bad: &mut Vec<String>) {
@@ -3674,13 +3714,16 @@ mod tests {
             (Metric::Duration, "duration", "Duration"),
             (Metric::P50, "p50", "Latency p50"),
             (Metric::P95, "p95", "Latency p95"),
+            (Metric::P99, "p99", "Latency p99"),
             (Metric::CallsPerSec, "calls/s", "Calls / s"),
+            (Metric::RequestsPerSec, "req/s", "Requests / s"),
+            (Metric::ErrorRate, "errors", "Errors"),
             (Metric::PeakMemory, "memory", "Peak memory"),
             (Metric::AvgCpu, "CPU", "CPU (avg)"),
         ] {
             assert_eq!((metric.short(), metric.label()), (short, text));
         }
-        assert_eq!(Metric::ALL.len(), 6);
+        assert_eq!(Metric::ALL.len(), 9);
         assert!(Metric::CallsPerSec.higher_is_better() && !Metric::P95.higher_is_better());
         assert_eq!(
             SCENARIO_METRICS,

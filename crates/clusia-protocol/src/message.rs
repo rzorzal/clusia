@@ -10,6 +10,7 @@ use clusia_core::diagram::{DiagramVersion, DiagramVersionInfo, EntryState};
 use clusia_core::functions::{
     CaseInput, CaseResult, CaseScope, CasesAsk, DriverCode, FunctionsView,
 };
+use clusia_core::load::{LoadAsk, LoadInput};
 use clusia_core::revalidation::Revalidation;
 use clusia_core::story::{StoryVersion, StoryVersionState};
 use clusia_core::system::{LogTail, SendResult, SystemView};
@@ -403,9 +404,11 @@ pub enum Command {
     GetCockpit {
         pr: PrRef,
     },
-    /// The system of a pull request (`Reply::System`).
+    /// The system of a pull request, or of main with `side: Main` (`Reply::System`).
     GetSystem {
         pr: PrRef,
+        #[serde(default)]
+        side: RunSide,
     },
     /// Starts the system of the review, which must be approved for `recipe_hash`
     /// (`Reply::System`). `keep` leaves it running when the app quits.
@@ -510,6 +513,27 @@ pub enum Command {
         pr: PrRef,
         function: String,
         ask: BenchAsk,
+    },
+    /// Saves the reviewer's overlay of one load test (`Reply::Cockpit`).
+    SaveLoad {
+        pr: PrRef,
+        load: String,
+        input: LoadInput,
+    },
+    /// Drops the reviewer's edits of one load test (`Reply::Cockpit`).
+    ResetLoad {
+        pr: PrRef,
+        load: String,
+    },
+    /// Removes one load test and its results (`Reply::Cockpit`).
+    RemoveLoad {
+        pr: PrRef,
+        load: String,
+    },
+    /// Asks the agent for load tests of the changed endpoints, in the background (`Reply::Ack`).
+    WriteLoads {
+        pr: PrRef,
+        ask: LoadAsk,
     },
     /// Creates main's worktree at the pull request's base (`Reply::Ack`).
     OpenMain {
@@ -1710,6 +1734,8 @@ pub enum TurnOrigin {
     Copilot,
     /// The endpoints turn of the system.
     System,
+    /// The load tests turn of the cockpit.
+    Load,
 }
 
 impl TurnOrigin {
@@ -5199,9 +5225,56 @@ mod tests {
                 pr: acme(),
                 function: "f-0123456789".into(),
             },
+            Command::SaveLoad {
+                pr: acme(),
+                load: "token-grant".into(),
+                input: clusia_core::load::LoadInput {
+                    mode: Some(clusia_core::load::LoadMode::Open { rate: 200 }),
+                    connections: Some(4),
+                    ..Default::default()
+                },
+            },
+            Command::ResetLoad {
+                pr: acme(),
+                load: "token-grant".into(),
+            },
+            Command::RemoveLoad {
+                pr: acme(),
+                load: "token-grant".into(),
+            },
+            Command::WriteLoads {
+                pr: acme(),
+                ask: clusia_core::load::LoadAsk::Fresh,
+            },
+            Command::WriteLoads {
+                pr: acme(),
+                ask: clusia_core::load::LoadAsk::Endpoint {
+                    endpoint: "POST /oauth/token".into(),
+                },
+            },
         ] {
             round_trip(cmd);
         }
+    }
+
+    #[test]
+    fn load_wire_format() {
+        use clusia_core::cockpit::CockpitView;
+        let request = |cmd| wire(&ClientMessage::Request { id: 5, cmd });
+        assert_eq!(
+            request(Command::WriteLoads {
+                pr: acme(),
+                ask: clusia_core::load::LoadAsk::Fresh,
+            }),
+            r#"{"type":"request","id":5,"cmd":{"write_loads":{"pr":"acme/widgets#7","ask":"fresh"}}}"#
+        );
+        assert_eq!(wire(&TurnOrigin::Load), r#""load""#);
+        assert!(!TurnOrigin::Load.is_chat());
+        // A view from a daemon without load tests reads with none.
+        let mut json = serde_json::to_value(CockpitView::new("abc")).unwrap();
+        json.as_object_mut().unwrap().remove("loads");
+        let old: CockpitView = serde_json::from_value(json).unwrap();
+        assert!(old.loads.is_empty());
     }
 
     #[test]
@@ -5341,9 +5414,25 @@ mod tests {
                 .to_string()
         };
         assert_eq!(
-            body(Command::GetSystem { pr: acme() }),
-            r#"{"get_system":{"pr":"acme/widgets#7"}}"#
+            body(Command::GetSystem {
+                pr: acme(),
+                side: RunSide::Pr,
+            }),
+            r#"{"get_system":{"pr":"acme/widgets#7","side":"pr"}}"#
         );
+        let old: Command =
+            serde_json::from_str(r#"{"get_system":{"pr":"acme/widgets#7"}}"#).unwrap();
+        assert_eq!(
+            old,
+            Command::GetSystem {
+                pr: acme(),
+                side: RunSide::Pr,
+            }
+        );
+        round_trip(Command::GetSystem {
+            pr: acme(),
+            side: RunSide::Main,
+        });
         assert_eq!(
             body(Command::StartSystem {
                 pr: acme(),
