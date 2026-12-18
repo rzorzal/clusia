@@ -881,7 +881,7 @@ pub(super) async fn run_step(walk: &Walk<'_>, step: &PlanStep) -> StepEnd {
         sink.flush();
         if matches!(ended, Ok(Ended::Exited(Some(0)))) {
             let project = stack.project.clone();
-            env::update_record(shared, walk.pr, |record| record.stack = Some(project)).await;
+            env::note_stack(shared, walk.pr, project).await;
         }
         super::set_container(shared, walk.pr, walk.id, None);
         return step_end(ended, limit, sink.tail());

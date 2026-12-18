@@ -679,6 +679,15 @@ pub(super) fn take_down_later(shared: &Shared, project: String) {
     });
 }
 
+/// The compose stack `project` of `pr` is up: the record names it, so a close, a forget or a
+/// shutdown takes it down. When the review was forgotten meanwhile, it goes down now.
+pub(super) async fn note_stack(shared: &Shared, pr: &PrRef, project: String) {
+    let noted = update_record(shared, pr, |record| record.stack = Some(project.clone())).await;
+    if !noted {
+        take_down_later(shared, project);
+    }
+}
+
 /// Changes the stored record of `pr` under the review lock, when there is one.
 pub(super) async fn rewrite_record(
     shared: &Shared,

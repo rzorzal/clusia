@@ -1162,11 +1162,13 @@ async fn services_up(start: &Start, accepted: &Accepted, project: &str) -> Step<
         Ok(Ended::Exited(Some(0))) => {
             let project = stack.project.clone();
             if start
-                .update_record(|record| record.stack = Some(project))
+                .update_record(|record| record.stack = Some(project.clone()))
                 .await
             {
                 Step::Done(())
             } else {
+                // The stack stays named, or goes down with a forgotten review.
+                env::note_stack(shared, &start.pr, project).await;
                 Step::Stopped
             }
         }

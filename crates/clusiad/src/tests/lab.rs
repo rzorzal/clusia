@@ -709,6 +709,50 @@ async fn publish_and_discard_take_the_stack_down() {
 }
 
 #[tokio::test]
+async fn a_stack_that_came_up_after_a_forget_goes_down() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        Vec::new(),
+        &[7, 8],
+        |x, _| {
+            x.on("docker", &["compose", "-p"], FakeReply::ok(""));
+        },
+    );
+    let project = |n: u64| format!("clusia-acme-widgets-1a2b3c-{n}");
+    let down = |n: u64| {
+        lab.calls_with(&[
+            "compose",
+            "-p",
+            &project(n),
+            "down",
+            "-v",
+            "--remove-orphans",
+        ])
+        .len()
+    };
+    assert!(matches!(
+        reviews::discard(&lab.shared, "test", &pr(7)).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    env::note_stack(&lab.shared, &pr(7), project(7)).await;
+    for _ in 0..200 {
+        if down(7) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(down(7), 1);
+    assert!(!lab.shared.paths.tests_file(&pr(7)).exists());
+    // A live review keeps it, named in its record.
+    env::note_stack(&lab.shared, &pr(8), project(8)).await;
+    assert_eq!(
+        load_tests(&lab.shared.paths, &pr(8)).unwrap().stack,
+        Some(project(8))
+    );
+    assert_eq!(down(8), 0);
+}
+
+#[tokio::test]
 async fn closing_a_saved_review_takes_its_stack_down_and_keeps_its_runs() {
     let lab = lab(
         Machine::Colima { running: true },
