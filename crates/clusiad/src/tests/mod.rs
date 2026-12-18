@@ -980,17 +980,21 @@ pub(super) fn forget_repo_facts(shared: &Shared, owner: &str, repo: &str) {
 /// The record stays (`forget` deletes it). Waits until the activity is gone, so the caller may
 /// take the review lock after.
 pub(crate) async fn stop_all(shared: &Shared, pr: &PrRef, why: Why) {
-    shared.tests.with(pr, |entry| {
+    let stopped_start = shared.tests.with(pr, |entry| {
         if let Some(activity) = &entry.activity {
             activity.fire(why);
         }
         if let Some(copilot) = &entry.copilot {
             copilot.fire(why);
         }
+        system::starting_run(entry)
     });
     let give_up = Instant::now() + STOP_WAIT;
     while !shared.tests.with(pr, |entry| entry.activity.is_none()) && Instant::now() < give_up {
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Some(id) = stopped_start {
+        system::closed_while_starting(shared, pr, id).await;
     }
     // The system may use the stack's network and services: it goes first.
     system::teardown(shared, pr, StopWhy::ReviewClosed).await;
