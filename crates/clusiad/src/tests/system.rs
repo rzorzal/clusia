@@ -1262,6 +1262,7 @@ async fn run_start(
     let record = env::load(&shared, &pr);
     let network = record.system.network;
     let config = shared.config.read().await.tests.clone();
+    let (cpus, memory_mb) = work::limits(shared.test_exec.as_ref(), &start.docker, &config).await;
     let mut env_list =
         clusia_testrun::docker::job_env(&usable.env.signals.ecosystems, &usable.recipe.tests.env);
     for (key, value) in &accepted.spec.env {
@@ -1289,8 +1290,8 @@ async fn run_start(
         env: env_list,
         ports: accepted.spec.ports.iter().map(|p| p.port).collect(),
         network,
-        cpus: Some(config.cpus_for(work::cores())),
-        memory_mb: Some(config.memory_mb),
+        cpus: Some(cpus),
+        memory_mb: Some(memory_mb),
         labels: labels.clone(),
     };
     let mounts: RunMounts = work::mounts(&usable.ctx, &usable.env);

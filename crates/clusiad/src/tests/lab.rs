@@ -2126,6 +2126,75 @@ async fn the_engine_check_names_the_engine_and_the_cores() {
     assert!(info.cores >= 1);
 }
 
+/// A Colima VM of 4 CPUs and 2 GiB.
+fn small_vm(exec: &FakeExec) {
+    exec.on(
+        "docker",
+        &["info", "--format", "{{.NCPU}} {{.MemTotal}}"],
+        FakeReply::ok("4 2147483648\n"),
+    );
+}
+
+#[tokio::test]
+async fn the_engine_check_says_when_the_config_asks_for_more_than_the_engine_has() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        Vec::new(),
+        &[],
+        |x, _| small_vm(x),
+    );
+    let Outcome::Ok(Reply::TestEngine(info)) = check_engine(&lab.shared, None).await else {
+        panic!("an answer");
+    };
+    assert!(
+        info.note.as_deref().is_some_and(
+            |n| n == "Colima has 4 CPUs and 2.0 GiB of memory, so test runs take at most that."
+        ),
+        "{:?}",
+        info.note
+    );
+
+    let mut config = lab.shared.config.write().await;
+    (config.tests.cpus, config.tests.memory_mb) = (2, 1024);
+    drop(config);
+    let Outcome::Ok(Reply::TestEngine(info)) = check_engine(&lab.shared, None).await else {
+        panic!("an answer");
+    };
+    assert_eq!(info.note, None, "within the engine's, nothing to say");
+}
+
+#[tokio::test]
+async fn a_work_step_asks_for_no_more_than_the_engine_has() {
+    let lab = lab(
+        Machine::Colima { running: true },
+        vec![answer(recipe())],
+        &[7],
+        |x, _| {
+            small_vm(x);
+            built(x);
+            x.on("docker", &["run"], FakeReply::ok(""));
+        },
+    );
+    // More CPUs than any VM, as a pinned count may be; the default 4096 MiB is above 2 GiB.
+    lab.shared.config.write().await.tests.cpus = 64;
+    generated(&lab, 7).await;
+    ready_after(&lab, 7).await;
+    let step = lab
+        .calls_with(&["run"])
+        .into_iter()
+        .map(|c| args_of(&c))
+        .find(|args| args.last().is_some_and(|a| a == "cargo fetch"))
+        .expect("the work step ran");
+    let value = |flag: &str| {
+        let at = step.iter().position(|a| a == flag).expect(flag);
+        step[at + 1].clone()
+    };
+    assert_eq!(
+        (value("--cpus"), value("--memory")),
+        ("4".into(), "2048m".into())
+    );
+}
+
 #[tokio::test]
 async fn the_engine_check_without_an_engine_says_why() {
     let lab = lab(Machine::NoEngine, Vec::new(), &[], |_, _| {});
