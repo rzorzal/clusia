@@ -554,6 +554,7 @@ async fn a_notify_event_reaches_the_ui_without_a_refresh() {
             sound: Some("leaf".into()),
             open: open.clone(),
             time_sensitive: true,
+            kind: Some(EventKind::ReviewRequested),
         },
     );
     match next(&rx) {
@@ -565,6 +566,7 @@ async fn a_notify_event_reaches_the_ui_without_a_refresh() {
                 n.time_sensitive,
                 "the interruption level is carried through"
             );
+            assert_eq!(n.kind_name(), "review_requested");
         }
         other => panic!("expected Notify, got {other:?}"),
     }
@@ -601,9 +603,23 @@ async fn permission_and_seen_become_commands() {
     writes
         .send(data::Outgoing::MarkInboxSeen(vec!["a".into()]))
         .unwrap();
+    writes
+        .send(data::Outgoing::Delivery(clusia_protocol::DeliveryReport {
+            id: "test-1".into(),
+            kind: "test".into(),
+            pr: None,
+            posted: true,
+            reason: None,
+            at: 1,
+        }))
+        .unwrap();
     assert_eq!(
-        fake.wait_for(2).await,
-        ["NotificationPermission", "MarkInboxSeen"]
+        fake.wait_for(3).await,
+        [
+            "NotificationPermission",
+            "MarkInboxSeen",
+            "NotificationOutcome"
+        ]
     );
 }
 

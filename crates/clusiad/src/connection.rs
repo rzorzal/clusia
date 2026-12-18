@@ -217,6 +217,7 @@ async fn session(stream: UnixStream, shared: &Arc<Shared>) -> Result<(), CodecEr
                     }
                     if tray.is_none() && topics.contains(clusia_protocol::topics::TRAY) {
                         tray = Some(Listener::new(shared, |s| &s.tray_listeners, None));
+                        crate::notifications::tray_started(shared);
                     }
                 }
                 let stop = matches!(cmd, Command::Shutdown);

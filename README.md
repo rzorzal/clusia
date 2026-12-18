@@ -308,7 +308,7 @@ Config › General has **Start at login**. **Quit** in the tray stops everything
 
 ## Troubleshooting
 
-**No notifications.** Check System Settings › Notifications › Clúsia. Config › Notifications shows the permission Clúsia sees and can send a test.
+**No notifications.** Run `clusia notifications status`: it shows the macOS permission the tray sees, whether the tray is running, whether Clúsia follows macOS Focus (then banners stay silent while a Focus is on), the quiet hours, and what became of the last notification posted and the last one that was not, with why. `clusia notifications test` posts one through the tray and says whether macOS took it; when macOS was never asked, it asks. Then check System Settings › Notifications › Clúsia (allowed, with Banners or Alerts) and any Focus that is on. If you reinstalled a build that is not signed with a Developer ID, check that System Settings still lists Clúsia as allowed: macOS may treat the new copy as a new app. `tray.log` has one line per notification posted or not posted, and the permission at start and whenever it changes. Config › Notifications shows the permission too, with **Open System Settings**.
 
 **`clusia: command not found`.** The link went to `~/.local/bin` and that folder is not on your `PATH`. Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
 

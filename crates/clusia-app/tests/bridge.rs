@@ -978,11 +978,16 @@ async fn tray_watcher(d: &common::Daemon) -> clusia_protocol::Client {
     watcher
 }
 
-/// The notifications among `events`: a banner, or an entry the inbox counts.
+/// The notifications among `events`: a banner, or an entry the inbox counts. The banner about
+/// the test daemon's missing token is left out: it waits for the first tray to subscribe.
 fn notified(events: &[Event]) -> Vec<String> {
     events
         .iter()
         .filter_map(|e| match e {
+            Event::Notify {
+                kind: Some(clusia_core::config::EventKind::SyncProblem),
+                ..
+            } => None,
             Event::Notify { title, .. } => Some(title.clone()),
             Event::InboxChanged { unseen } => Some(format!("inbox: {unseen}")),
             _ => None,

@@ -175,6 +175,48 @@ pub fn decide(
     }
 }
 
+/// Why `decide` posted no macOS notification for an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silenced {
+    /// The settings turn macOS notifications off for the event's kind.
+    RouteOff,
+    /// Inside the quiet hours.
+    QuietHours,
+    /// Folded into a notification posted moments ago for the same pull request.
+    Burst,
+}
+
+impl Silenced {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::RouteOff => "macOS notifications are off for this kind of event",
+            Self::QuietHours => "inside the quiet hours",
+            Self::Burst => "grouped into a burst on the same pull request",
+        }
+    }
+}
+
+/// Why `decide` gives `event` no macOS notification, or `None` when it gives one. The checks
+/// run in `decide`'s order: the route first, then the quiet hours, then the burst.
+pub fn silenced(
+    event: &NotifyEvent,
+    cfg: &Notifications,
+    now: LocalTime,
+    recent: &Recent,
+) -> Option<Silenced> {
+    if decide(event, cfg, now, recent).macos {
+        return None;
+    }
+    let urgent = event.is_urgent();
+    Some(if !cfg.route(event.kind).macos {
+        Silenced::RouteOff
+    } else if !urgent && in_dnd(&cfg.dnd, now) {
+        Silenced::QuietHours
+    } else {
+        Silenced::Burst
+    })
+}
+
 /// The line under a notification's title: the repository and number, or nothing.
 pub fn subtitle(event: &NotifyEvent) -> String {
     event
@@ -722,6 +764,32 @@ mod tests {
         assert!(!d.macos);
         assert_eq!(d.sound, None);
         assert!(decide(&e, &cfg, NOON, &Recent::default()).macos);
+    }
+
+    #[test]
+    fn a_silenced_event_names_why() {
+        let mut cfg = Notifications {
+            dnd: workdays((19, 0), (9, 0)),
+            ..Notifications::default()
+        };
+        let e = event(EventKind::ReviewRequested, Some(7), 1000);
+        let night = time(Weekday::Wed, 22, 0);
+        let none = Recent::default();
+        assert_eq!(silenced(&e, &cfg, NOON, &none), None);
+        assert_eq!(silenced(&e, &cfg, night, &none), Some(Silenced::QuietHours));
+        let mut recent = Recent::default();
+        recent.record(&GroupKey(pr(7)), 990);
+        assert_eq!(silenced(&e, &cfg, NOON, &recent), Some(Silenced::Burst));
+        cfg.events
+            .get_mut(&EventKind::ReviewRequested)
+            .unwrap()
+            .macos = false;
+        assert_eq!(
+            silenced(&e, &cfg, night, &recent),
+            Some(Silenced::RouteOff),
+            "the route is named first"
+        );
+        assert!(Silenced::RouteOff.reason().contains("off"));
     }
 
     #[test]

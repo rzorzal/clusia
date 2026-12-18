@@ -138,6 +138,13 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
             notifications::set_permission(shared, status);
             Outcome::Ok(Reply::Ack)
         }
+        Command::NotificationOutcome { report } => {
+            notifications::outcome(shared, report);
+            Outcome::Ok(Reply::Ack)
+        }
+        Command::GetNotificationState => {
+            Outcome::Ok(Reply::NotificationState(notifications::state(shared).await))
+        }
         Command::TestNotification => {
             if shared.tray_listeners.load(Ordering::SeqCst) == 0 {
                 return Outcome::Err(ProtocolError::new(
@@ -145,8 +152,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
                     "the menu bar tray is not running; open Clusia.app and try again",
                 ));
             }
-            notifications::send_test(shared).await;
-            Outcome::Ok(Reply::Ack)
+            Outcome::Ok(Reply::Value(notifications::send_test(shared).await))
         }
         Command::SetStartAtLogin { on } => crate::login::set_start_at_login(shared, on).await,
         Command::GetInbox => Outcome::Ok(Reply::Inbox(notifications::inbox(shared).await)),
