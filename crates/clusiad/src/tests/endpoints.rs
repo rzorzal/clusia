@@ -531,4 +531,30 @@ mod tests {
         assert!(read_endpoints(wt.path(), &["api".into()]).refused);
         assert!(write_endpoints_file(wt.path(), &stored()).is_err());
     }
+
+    #[tokio::test]
+    async fn the_endpoints_turn_is_a_system_turn() {
+        use crate::tests::lab::pr;
+        use crate::tests::system_lab::{settle_endpoints, system_lab};
+        let (lab, _api) = system_lab(vec![clusia_harness::testkit::Turn::hanging()]).await;
+        assert!(matches!(
+            write_endpoints(&lab.shared, &pr(7)).await,
+            Outcome::Ok(Reply::Ack)
+        ));
+        let live = || -> Vec<TurnOrigin> {
+            (1..=20)
+                .filter_map(|turn| lab.shared.sessions.origin_of(&pr(7), turn))
+                .collect()
+        };
+        for _ in 0..500 {
+            if !live().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(live(), [TurnOrigin::System]);
+        crate::tests::stop(&lab.shared, &pr(7));
+        settle_endpoints(&lab).await;
+        assert!(live().is_empty());
+    }
 }
