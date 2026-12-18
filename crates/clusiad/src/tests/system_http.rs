@@ -98,6 +98,7 @@ pub(super) fn guarded(
 pub(super) async fn send(
     shared: &Shared,
     pr: &PrRef,
+    side: RunSide,
     endpoint: &str,
     request: SendRequest,
 ) -> SendResult {
@@ -115,7 +116,7 @@ pub(super) async fn send(
         error: None,
         at: now_unix(),
     };
-    let url = match guard(shared, pr, RunSide::Pr, request.port, &request.target) {
+    let url = match guard(shared, pr, side, request.port, &request.target) {
         Ok(url) => url,
         Err(refusal) => {
             result.error = Some(refusal);
@@ -225,11 +226,12 @@ fn error_chain(e: &reqwest::Error) -> String {
 pub(super) async fn check(
     shared: &Shared,
     pr: &PrRef,
+    side: RunSide,
     host_port: u16,
     path: &str,
 ) -> (bool, String) {
     let no_answer = || (false, "no answer".to_string());
-    let Ok(url) = guard(shared, pr, RunSide::Pr, host_port, path) else {
+    let Ok(url) = guard(shared, pr, side, host_port, path) else {
         return no_answer();
     };
     let sent = client()
@@ -382,7 +384,7 @@ mod tests {
             .mount(&api)
             .await;
         // A 3xx is shown as it is, never followed; 200 to 399 counts as healthy.
-        let (healthy, text) = check(&lab.shared, &pr(7), port, "/redirect").await;
+        let (healthy, text) = check(&lab.shared, &pr(7), RunSide::Pr, port, "/redirect").await;
         assert!(healthy);
         assert_eq!(text, "302");
         assert_eq!(other.received_requests().await.unwrap().len(), 0);
@@ -404,21 +406,21 @@ mod tests {
             .mount(&api)
             .await;
         assert_eq!(
-            check(&lab.shared, &pr(7), port, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port, "/health").await,
             (true, "200".to_string())
         );
         assert_eq!(
-            check(&lab.shared, &pr(7), port, "/down").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port, "/down").await,
             (false, "503".to_string())
         );
         // Nothing listens on the port: refused.
         assert_eq!(
-            check(&lab.shared, &pr(7), closed, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, closed, "/health").await,
             (false, "no answer".to_string())
         );
         // A port that is not mapped is never asked.
         assert_eq!(
-            check(&lab.shared, &pr(7), port + 1, "/health").await,
+            check(&lab.shared, &pr(7), RunSide::Pr, port + 1, "/health").await,
             (false, "no answer".to_string())
         );
     }

@@ -2,25 +2,27 @@
 //! it lives, and torn down whole. The engine calls are `clusia_testrun::system`'s argument
 //! lists; this file holds the states, the limit, health, the logs and the view.
 //!
-//! All of a system's state is `Entry.system`, changed only under `Bench::with`. Every task a
-//! start spawns carries the run's id and does nothing once the entry holds another run or the
-//! run's stop has fired, so nothing it does outlives the system.
+//! A review has two systems: the pull request's (`Entry.system`) and main's
+//! (`Entry.main_system`), started in main's worktree with the same recipe and image. All of a
+//! system's state is its slot, changed only under `Bench::with`. Every task a start spawns
+//! carries the run's id (unique across both slots) and does nothing once the slot holds another
+//! run or the run's stop has fired, so nothing it does outlives the system.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use clusia_core::PrRef;
-use clusia_core::cockpit::RunSide;
+use clusia_core::cockpit::{MAIN_FIRST, RunSide};
 use clusia_core::printable::{printable, printable_lines};
 use clusia_core::system::{
     HEALTH_COMMAND_SECS, HealthCheck, LOG_BATCH_MAX, LOG_LINES_MAX, LOG_TAIL_LINES, LogTail,
-    MAIN_SYSTEM_LATER, NEEDS_CONTAINER, NO_REVIEW_SYSTEM, NO_SYSTEM, NOT_UP, OLDER_RECIPE_TEXT,
-    PortView, ProcessView, SYSTEM_NOT_APPROVED, SYSTEM_STOPPING, SendResult, ServiceState,
-    ServiceView, StartStage, StopWhy, SystemFailure, SystemLive, SystemState, SystemSupport,
-    SystemView, older_head_text, send_request, systems_full_text,
+    NEEDS_CONTAINER, NO_REVIEW_SYSTEM, NO_SYSTEM, NOT_UP, OLDER_RECIPE_TEXT, PortView, ProcessView,
+    SYSTEM_NOT_APPROVED, SYSTEM_STOPPING, SendResult, ServiceState, ServiceView, StartStage,
+    StopWhy, SystemFailure, SystemLive, SystemState, SystemSupport, SystemView, older_head_text,
+    send_request, systems_full_text,
 };
 use clusia_core::tests::{
     RECIPE_CHANGED, RunnerKind, StepPlace, StepState, TestsPhase, TestsRecord,
@@ -40,6 +42,7 @@ use clusia_testrun::system::{
 use tokio::task::JoinHandle;
 
 use super::env::{self, RecipeState, Snapshot};
+use super::main_tree::{self, MainState};
 use super::work::{self, Usable, Walk};
 use super::{Doing, Live, SET_UP_FIRST, Started};
 use crate::reviews;
@@ -118,12 +121,14 @@ impl ProcessLog {
 /// One start of a review's system, from `Starting` until a new start replaces it.
 pub(crate) struct SystemRun {
     pub id: u64,
+    /// The pull request's system or main's.
+    pub side: RunSide,
     pub state: SystemState,
     pub keep: bool,
     pub head: String,
     pub recipe_hash: String,
     pub names: SystemNames,
-    /// The compose project of the review's stack, with `[services]`.
+    /// The compose project of the review's stack, with `[services]`; main's own on main.
     pub project: Option<String>,
     pub ports: Vec<PortView>,
     pub services: Vec<ServiceView>,
@@ -147,6 +152,7 @@ pub(crate) struct SystemRun {
 impl SystemRun {
     pub(super) fn new(
         id: u64,
+        side: RunSide,
         names: SystemNames,
         head: String,
         recipe_hash: String,
@@ -154,6 +160,7 @@ impl SystemRun {
     ) -> SystemRun {
         SystemRun {
             id,
+            side,
             state: SystemState::NotStarted,
             keep,
             head,
@@ -176,8 +183,23 @@ impl SystemRun {
     }
 }
 
-/// Changes run `id` of `pr`, when it is still the review's run. A review that was forgotten
-/// is not brought back.
+/// The system of `side` in the review's entry.
+pub(super) fn slot(entry: &super::Entry, side: RunSide) -> Option<&SystemRun> {
+    match side {
+        RunSide::Pr => entry.system.as_ref(),
+        RunSide::Main => entry.main_system.as_ref(),
+    }
+}
+
+pub(super) fn slot_mut(entry: &mut super::Entry, side: RunSide) -> &mut Option<SystemRun> {
+    match side {
+        RunSide::Pr => &mut entry.system,
+        RunSide::Main => &mut entry.main_system,
+    }
+}
+
+/// Changes run `id` of `pr`, on either side, when it is still the review's run. A review that
+/// was forgotten is not brought back.
 fn with_run<R>(
     shared: &Shared,
     pr: &PrRef,
@@ -185,26 +207,61 @@ fn with_run<R>(
     change: impl FnOnce(&mut SystemRun) -> R,
 ) -> Option<R> {
     let mut table = shared.tests.table.lock().unwrap_or_else(|p| p.into_inner());
-    table
-        .get_mut(pr)?
-        .system
-        .as_mut()
-        .filter(|run| run.id == id)
+    let entry = table.get_mut(pr)?;
+    [entry.system.as_mut(), entry.main_system.as_mut()]
+        .into_iter()
+        .flatten()
+        .find(|run| run.id == id)
         .map(change)
 }
 
-/// Every live system: what the sweep must leave alone and what the app's quit stops.
-pub(super) fn live_systems(shared: &Shared) -> Vec<(PrRef, SystemNames, bool)> {
+/// The side of run `id`; the pull request's when the run is gone.
+fn side_of(shared: &Shared, pr: &PrRef, id: u64) -> RunSide {
+    with_run(shared, pr, id, |run| run.side).unwrap_or_default()
+}
+
+/// Tells every window where the system of run `id` stands.
+async fn tell_run(shared: &Shared, pr: &PrRef, id: u64) {
+    tell_system(shared, pr, side_of(shared, pr, id)).await;
+}
+
+/// Every live system of both sides: what the sweep must leave alone and what the app's quit
+/// stops.
+pub(super) fn live_systems(shared: &Shared) -> Vec<(PrRef, RunSide, SystemNames, bool)> {
     let table = shared.tests.table.lock().unwrap_or_else(|p| p.into_inner());
-    let mut live: Vec<(PrRef, SystemNames, bool)> = table
+    let mut live: Vec<(PrRef, RunSide, SystemNames, bool)> = table
         .iter()
-        .filter_map(|(pr, entry)| {
-            let run = entry.system.as_ref().filter(|run| run.state.is_live())?;
-            Some((pr.clone(), run.names.clone(), run.keep))
+        .flat_map(|(pr, entry)| {
+            [entry.system.as_ref(), entry.main_system.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|run| run.state.is_live())
+                .map(|run| (pr.clone(), run.side, run.names.clone(), run.keep))
         })
         .collect();
-    live.sort_by(|a, b| a.0.cmp(&b.0));
+    live.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     live
+}
+
+/// The live systems other than `side`'s of `pr`, which the limit counts.
+fn other_systems(
+    table: &HashMap<PrRef, super::Entry>,
+    pr: &PrRef,
+    side: RunSide,
+) -> Vec<(PrRef, RunSide)> {
+    let mut others: Vec<(PrRef, RunSide)> = table
+        .iter()
+        .flat_map(|(other, entry)| {
+            [entry.system.as_ref(), entry.main_system.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|run| run.state.is_live())
+                .map(|run| (other.clone(), run.side))
+        })
+        .filter(|(other, other_side)| !(other == pr && *other_side == side))
+        .collect();
+    others.sort();
+    others
 }
 
 /// Whether `state` has mapped ports a request may reach.
@@ -221,13 +278,8 @@ fn reachable(state: &SystemState) -> bool {
 
 /// The host ports of the review's live system on `side`; none when it is not up.
 pub(super) fn mapped_host_ports(shared: &Shared, pr: &PrRef, side: RunSide) -> Vec<u16> {
-    if side == RunSide::Main {
-        return Vec::new();
-    }
     shared.tests.with(pr, |entry| {
-        entry
-            .system
-            .as_ref()
+        slot(entry, side)
             .filter(|run| reachable(&run.state))
             .map(|run| run.ports.iter().filter_map(|p| p.host_port).collect())
             .unwrap_or_default()
@@ -235,13 +287,13 @@ pub(super) fn mapped_host_ports(shared: &Shared, pr: &PrRef, side: RunSide) -> V
 }
 
 /// Keeps a Send result as the endpoint's last, and tells the windows.
-pub(super) async fn store_send(shared: &Shared, pr: &PrRef, result: SendResult) {
+pub(super) async fn store_send(shared: &Shared, pr: &PrRef, side: RunSide, result: SendResult) {
     shared.tests.with(pr, |entry| {
-        if let Some(run) = entry.system.as_mut() {
+        if let Some(run) = slot_mut(entry, side).as_mut() {
             run.sends.insert(result.endpoint.clone(), result);
         }
     });
-    tell_system(shared, pr).await;
+    tell_system(shared, pr, side).await;
 }
 
 /// Called whenever a system leaves `Starting`: with no window open, the app may have quit
@@ -405,8 +457,33 @@ fn port_views(spec: &SystemSpec) -> Vec<PortView> {
         .collect()
 }
 
-/// What the clients see of the system of `pr`.
-pub(super) async fn system_view(shared: &Shared, pr: &PrRef) -> SystemView {
+/// What main's system can do: everything the pull request's needs but its approval, then
+/// main's worktree ready and main's own approval of the SYSTEM section.
+fn main_support(snap: &Snapshot, main: &MainState) -> SystemSupport {
+    match support_of(snap) {
+        SystemSupport::Ready | SystemSupport::NeedsApproval => {}
+        other => return other,
+    }
+    if !main.ready {
+        return SystemSupport::NeedsSetup {
+            reason: MAIN_FIRST.into(),
+        };
+    }
+    let approved = main
+        .view
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.system.as_ref())
+        .is_some_and(|system| system.approved);
+    if !approved {
+        return SystemSupport::NeedsApproval;
+    }
+    SystemSupport::Ready
+}
+
+/// What the clients see of the system of `pr` on `side`. Main's lists the pull request's
+/// endpoints: they are what a comparison sends to both.
+pub(super) async fn system_view(shared: &Shared, pr: &PrRef, side: RunSide) -> SystemView {
     if super::active(shared, pr).is_err() {
         let head = reviews::load_stored(shared, pr)
             .ok()
@@ -414,24 +491,46 @@ pub(super) async fn system_view(shared: &Shared, pr: &PrRef) -> SystemView {
             .map(|review| review.head_sha)
             .unwrap_or_default();
         let mut view = SystemView::new(&head);
+        view.side = side;
         view.support = SystemSupport::Unavailable {
             reason: NO_REVIEW_SYSTEM.into(),
         };
         return view;
     }
     let snap = env::snapshot(shared, pr).await;
-    let support = support_of(&snap);
+    let (support, head, plan_hash, recorded) = match side {
+        RunSide::Pr => (
+            support_of(&snap),
+            snap.head.clone(),
+            snap.plan.as_ref().map(|plan| plan.recipe_hash.clone()),
+            snap.record.system.live.is_some(),
+        ),
+        RunSide::Main => {
+            let main = main_tree::main_state_of(shared, pr, &snap).await;
+            (
+                main_support(&snap, &main),
+                main.view.base.clone().unwrap_or_default(),
+                main.view.plan.as_ref().map(|plan| plan.recipe_hash.clone()),
+                snap.record.main_system.live.is_some(),
+            )
+        }
+    };
     let (run, writing, endpoints_failed) = shared.tests.with(pr, |entry| {
         (
-            entry.system.as_ref().map(seen),
+            slot(entry, side).map(seen),
+            side == RunSide::Pr
+                && entry
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.doing == Doing::Endpoints),
             entry
-                .activity
-                .as_ref()
-                .is_some_and(|a| a.doing == Doing::Endpoints),
-            entry.endpoints_failed.clone(),
+                .endpoints_failed
+                .clone()
+                .filter(|_| side == RunSide::Pr),
         )
     });
-    let mut view = SystemView::new(&snap.head);
+    let mut view = SystemView::new(&head);
+    view.side = side;
     view.support = support;
     view.network = snap.record.system.network;
     let recipe = match &snap.recipe {
@@ -471,19 +570,18 @@ pub(super) async fn system_view(shared: &Shared, pr: &PrRef) -> SystemView {
                         mapped.insert(port.name.clone(), host);
                     }
                 }
-                if !snap.head.is_empty() && run.head != snap.head {
-                    view.note = Some(older_head_text(&snap.head));
-                } else if snap
-                    .plan
+                if !head.is_empty() && run.head != head {
+                    view.note = Some(older_head_text(&head));
+                } else if plan_hash
                     .as_ref()
-                    .is_some_and(|plan| plan.recipe_hash != run.recipe_hash)
+                    .is_some_and(|hash| *hash != run.recipe_hash)
                 {
                     // `spec` above is the current recipe's, not the one the containers run.
                     view.note = Some(OLDER_RECIPE_TEXT.into());
                 }
             }
         }
-        None if snap.record.system.live.is_some() => {
+        None if recorded => {
             view.state = SystemState::Stopped {
                 why: StopWhy::DaemonRestart,
             };
@@ -507,9 +605,10 @@ pub(super) async fn system_view(shared: &Shared, pr: &PrRef) -> SystemView {
     view
 }
 
-/// Tells every window where the system of `pr` stands; the only publisher of `SystemChanged`.
-pub(super) async fn tell_system(shared: &Shared, pr: &PrRef) {
-    let view = system_view(shared, pr).await;
+/// Tells every window where the system of `pr` on `side` stands; the only publisher of
+/// `SystemChanged`.
+pub(super) async fn tell_system(shared: &Shared, pr: &PrRef, side: RunSide) {
+    let view = system_view(shared, pr, side).await;
     shared.publish(
         topics::TESTS,
         Event::SystemChanged {
@@ -524,14 +623,17 @@ fn reply(view: SystemView) -> Outcome {
 }
 
 /// `GetSystem`.
-pub(crate) async fn system(shared: &Arc<Shared>, pr: &PrRef) -> Outcome {
-    reply(system_view(shared, pr).await)
+pub(crate) async fn system(shared: &Arc<Shared>, pr: &PrRef, side: RunSide) -> Outcome {
+    reply(system_view(shared, pr, side).await)
 }
 
-/// A start the request accepted.
+/// A start the request accepted. On main, `usable` is main's: its worktree, environment, base
+/// and plan, with the pull request's recipe and image.
 pub(super) struct Accepted {
+    side: RunSide,
     usable: Usable,
     spec: SystemSpec,
+    mounts: RunMounts,
 }
 
 pub(super) enum Accept {
@@ -545,7 +647,8 @@ fn refuse(message: impl Into<String>) -> Outcome {
 }
 
 /// The checks of a start, in the order a reviewer fixes them. `restart` is a start that
-/// replaces the review's own live system, which it then never counts against the limit.
+/// replaces the review's own live system on `side`, which it then never counts against the
+/// limit. Main's start needs main's worktree ready and main's own approval of the system.
 #[allow(clippy::result_large_err)] // `Outcome` is the handlers' error currency
 pub(super) async fn accept_start(
     shared: &Arc<Shared>,
@@ -554,9 +657,6 @@ pub(super) async fn accept_start(
     recipe_hash: &str,
     restart: bool,
 ) -> Result<Accept, Outcome> {
-    if side == RunSide::Main {
-        return Err(refuse(MAIN_SYSTEM_LATER));
-    }
     super::active(shared, pr)?;
     let ctx = env::Ctx::new(shared, pr).map_err(refuse)?;
     env::refresh_shipped(shared, &ctx).await;
@@ -581,6 +681,10 @@ pub(super) async fn accept_start(
             return Err(refuse(NEEDS_CONTAINER));
         }
     }
+    let main = match side {
+        RunSide::Pr => None,
+        RunSide::Main => Some(main_tree::main_state_of(shared, pr, &snap).await),
+    };
     let usable = work::usable(snap)?;
     let Some(spec) = usable.recipe.system.clone() else {
         return Err(refuse(NO_SYSTEM));
@@ -588,18 +692,54 @@ pub(super) async fn accept_start(
     if usable.env.runner != RunnerKind::Container {
         return Err(refuse(NEEDS_CONTAINER));
     }
-    if recipe_hash != usable.plan.recipe_hash {
-        return Err(refuse(RECIPE_CHANGED));
-    }
-    if !usable.plan.ready || !system_steps_done(&usable.plan) {
-        return Err(refuse(SET_UP_FIRST));
-    }
-    if !usable.plan.system.as_ref().is_some_and(|s| s.approved) {
-        return Err(refuse(SYSTEM_NOT_APPROVED));
-    }
+    let (usable, mounts) = match main {
+        None => {
+            if recipe_hash != usable.plan.recipe_hash {
+                return Err(refuse(RECIPE_CHANGED));
+            }
+            if !usable.plan.ready || !system_steps_done(&usable.plan) {
+                return Err(refuse(SET_UP_FIRST));
+            }
+            if !usable.plan.system.as_ref().is_some_and(|s| s.approved) {
+                return Err(refuse(SYSTEM_NOT_APPROVED));
+            }
+            let mounts = work::mounts(&usable.ctx, &usable.env);
+            (usable, mounts)
+        }
+        Some(main) => {
+            // Main runs the pull request's image and forwarder: those are built first.
+            if !system_steps_done(&usable.plan) || usable.image.is_none() {
+                return Err(refuse(SET_UP_FIRST));
+            }
+            let (Some(plan), Some(ctx), Some(env), Some(base)) =
+                (main.view.plan, main.ctx, main.env, main.view.base)
+            else {
+                return Err(refuse(MAIN_FIRST));
+            };
+            if !main.ready {
+                return Err(refuse(MAIN_FIRST));
+            }
+            if recipe_hash != plan.recipe_hash {
+                return Err(refuse(RECIPE_CHANGED));
+            }
+            if !plan.system.as_ref().is_some_and(|s| s.approved) {
+                return Err(refuse(SYSTEM_NOT_APPROVED));
+            }
+            let mounts = main_tree::mounts_for_main(&ctx, &env);
+            let usable = Usable {
+                head: base,
+                ctx,
+                env,
+                recipe: usable.recipe,
+                plan,
+                image: usable.image,
+            };
+            (usable, mounts)
+        }
+    };
     let state = shared
         .tests
-        .with(pr, |entry| entry.system.as_ref().map(|r| r.state));
+        .with(pr, |entry| slot(entry, side).map(|r| r.state));
     if state == Some(SystemState::Stopping) {
         return Err(refuse(SYSTEM_STOPPING));
     }
@@ -607,15 +747,19 @@ pub(super) async fn accept_start(
         return Ok(Accept::Live);
     }
     let max = shared.config.read().await.tests.systems_max;
-    let others: Vec<PrRef> = live_systems(shared)
-        .into_iter()
-        .map(|(other, _, _)| other)
-        .filter(|other| other != pr)
-        .collect();
+    let others = {
+        let table = shared.tests.table.lock().unwrap_or_else(|p| p.into_inner());
+        other_systems(&table, pr, side)
+    };
     if others.len() >= max as usize {
         return Err(refuse(systems_full_text(max, &others)));
     }
-    Ok(Accept::Start(Box::new(Accepted { usable, spec })))
+    Ok(Accept::Start(Box::new(Accepted {
+        side,
+        usable,
+        spec,
+        mounts,
+    })))
 }
 
 /// The engine of the accepted start.
@@ -636,27 +780,43 @@ pub(crate) async fn start_system(
         Ok(Accept::Start(accepted)) => accepted,
         Ok(Accept::Live) => {
             if keep {
-                set_keep(shared, pr).await;
+                set_keep(shared, pr, side).await;
             }
-            return reply(system_view(shared, pr).await);
+            return reply(system_view(shared, pr, side).await);
         }
         Err(out) => return out,
     };
-    let started = match super::begin(shared, pr, Doing::System, TestsPhase::Waiting) {
+    let started = match begin_system(shared, pr, side) {
         Ok(started) => started,
-        Err(refused) => return refused.outcome(pr),
+        Err(out) => return out,
     };
     if let Err(out) = launch(shared, pr, *accepted, keep, started).await {
         return out;
     }
-    reply(system_view(shared, pr).await)
+    reply(system_view(shared, pr, side).await)
+}
+
+/// Takes the review's slot for a start or a restart of `side`'s system.
+#[allow(clippy::result_large_err)] // `Outcome` is the handlers' error currency
+fn begin_system(shared: &Arc<Shared>, pr: &PrRef, side: RunSide) -> Result<Started, Outcome> {
+    let started = super::begin(shared, pr, Doing::System, TestsPhase::Waiting)
+        .map_err(|refused| refused.outcome(pr))?;
+    shared.tests.with(pr, |entry| entry.system_side = side);
+    Ok(started)
+}
+
+/// The record of `side`'s system.
+fn record_of(record: &mut TestsRecord, side: RunSide) -> &mut clusia_core::system::SystemRecord {
+    match side {
+        RunSide::Pr => &mut record.system,
+        RunSide::Main => &mut record.main_system,
+    }
 }
 
 /// A live system asked to start again from the terminal is kept from then on.
-async fn set_keep(shared: &Shared, pr: &PrRef) {
+async fn set_keep(shared: &Shared, pr: &PrRef, side: RunSide) {
     let changed = shared.tests.with(pr, |entry| {
-        entry
-            .system
+        slot_mut(entry, side)
             .as_mut()
             .filter(|run| run.state.is_live() && !run.keep)
             .map(|run| run.keep = true)
@@ -664,12 +824,12 @@ async fn set_keep(shared: &Shared, pr: &PrRef) {
     });
     if changed {
         env::update_record(shared, pr, |record| {
-            if let Some(live) = record.system.live.as_mut() {
+            if let Some(live) = record_of(record, side).live.as_mut() {
                 live.keep = true;
             }
         })
         .await;
-        tell_system(shared, pr).await;
+        tell_system(shared, pr, side).await;
     }
 }
 
@@ -687,15 +847,16 @@ async fn launch(
 ) -> Result<(), Outcome> {
     let max = shared.config.read().await.tests.systems_max;
     let run_id = u64::from(shared.tests.seq());
+    let side = accepted.side;
     let usable = &accepted.usable;
-    let project = usable
-        .recipe
-        .services
-        .as_ref()
-        .map(|_| names::compose_project(&usable.ctx.slug, pr.number));
-    let names = system_names(&usable.ctx.slug, pr.number, RunSide::Pr, project.clone());
+    let project = usable.recipe.services.as_ref().map(|_| match side {
+        RunSide::Pr => names::compose_project(&usable.ctx.slug, pr.number),
+        RunSide::Main => names::main_compose_project(&usable.ctx.slug, pr.number),
+    });
+    let names = system_names(&usable.ctx.slug, pr.number, side, project.clone());
     let mut run = SystemRun::new(
         run_id,
+        side,
         names,
         usable.head.clone(),
         usable.plan.recipe_hash.clone(),
@@ -723,18 +884,11 @@ async fn launch(
     run.activity = Some(started.id);
     let installed = {
         let mut table = shared.tests.table.lock().unwrap_or_else(|p| p.into_inner());
-        let mut others: Vec<PrRef> = table
-            .iter()
-            .filter(|(other, entry)| {
-                *other != pr && entry.system.as_ref().is_some_and(|r| r.state.is_live())
-            })
-            .map(|(other, _)| other.clone())
-            .collect();
-        others.sort();
+        let others = other_systems(&table, pr, side);
         if others.len() >= max as usize {
             Err(systems_full_text(max, &others))
         } else {
-            table.entry(pr.clone()).or_default().system = Some(run);
+            *slot_mut(table.entry(pr.clone()).or_default(), side) = Some(run);
             Ok(())
         }
     };
@@ -742,7 +896,7 @@ async fn launch(
         end_activity(shared, pr, started.id);
         return Err(refuse(message));
     }
-    tell_system(shared, pr).await;
+    tell_system(shared, pr, side).await;
     let (shared, pr) = (shared.clone(), pr.clone());
     tokio::spawn(async move {
         let act = started.id;
@@ -768,7 +922,9 @@ async fn launch(
         }
         let forgotten = {
             let table = shared.tests.table.lock().unwrap_or_else(|p| p.into_inner());
-            table.get(&pr).is_none_or(|entry| entry.system.is_none())
+            table
+                .get(&pr)
+                .is_none_or(|entry| slot(entry, side).is_none())
         };
         if forgotten {
             // The review was forgotten while the start ran: what the start made after the
@@ -804,10 +960,13 @@ fn end_activity(shared: &Shared, pr: &PrRef, id: u64) {
         if entry.activity.as_ref().is_some_and(|a| a.id == id) {
             entry.activity = None;
         }
-        if let Some(run) = entry.system.as_mut()
-            && run.activity == Some(id)
+        for run in [entry.system.as_mut(), entry.main_system.as_mut()]
+            .into_iter()
+            .flatten()
         {
-            run.activity = None;
+            if run.activity == Some(id) {
+                run.activity = None;
+            }
         }
     });
 }
@@ -836,7 +995,7 @@ async fn set_state(shared: &Arc<Shared>, pr: &PrRef, id: u64, state: SystemState
             release(shared, pr, id);
             on_settled(shared);
         }
-        tell_system(shared, pr).await;
+        tell_run(shared, pr, id).await;
     }
     changed
 }
@@ -1025,14 +1184,14 @@ async fn stop_start(shared: &Arc<Shared>, pr: &PrRef, id: u64, why: StopWhy) {
     if !ours {
         return;
     }
-    tell_system(shared, pr).await;
+    tell_run(shared, pr, id).await;
     teardown_quiet(shared, pr, id).await;
     with_run(shared, pr, id, |run| {
         run.state = SystemState::Stopped { why };
         run.tearing = false;
     });
     release(shared, pr, id);
-    tell_system(shared, pr).await;
+    tell_run(shared, pr, id).await;
 }
 
 /// The start went wrong: everything it made goes first, then it ends `Failed` with `failure`.
@@ -1058,7 +1217,7 @@ async fn fail(shared: &Arc<Shared>, pr: &PrRef, id: u64, failure: SystemFailure)
     });
     release(shared, pr, id);
     on_settled(shared);
-    tell_system(shared, pr).await;
+    tell_run(shared, pr, id).await;
 }
 
 /// Whether every service of the review's stack runs now, as compose says.
@@ -1120,7 +1279,7 @@ async fn services_up(start: &Start, accepted: &Accepted, project: &str) -> Step<
         recipe: &usable.recipe,
         hash: &usable.plan.recipe_hash,
         stop: &start.act_stop,
-        main: false,
+        main: accepted.side == RunSide::Main,
         image_tag: None,
     };
     let failed = |exit_code: Option<i32>, tail: String| {
@@ -1136,11 +1295,12 @@ async fn services_up(start: &Start, accepted: &Accepted, project: &str) -> Step<
             tail: tail_text(&tail),
         }))
     };
+    // Main's stack is its system's own, never the one the pull request's tests share.
     let kept = shared.tests.with(&start.pr, |entry| {
         entry
             .stack
             .clone()
-            .filter(|(hash, _)| *hash == usable.plan.recipe_hash)
+            .filter(|(hash, _)| *hash == usable.plan.recipe_hash && accepted.side == RunSide::Pr)
             .map(|(_, stack)| stack)
     });
     let stack = match kept {
@@ -1164,14 +1324,21 @@ async fn services_up(start: &Start, accepted: &Accepted, project: &str) -> Step<
     match ended {
         Ok(Ended::Exited(Some(0))) => {
             let project = stack.project.clone();
-            if start
-                .update_record(|record| record.stack = Some(project.clone()))
-                .await
-            {
+            let side = accepted.side;
+            let noted = start
+                .update_record(|record| match side {
+                    RunSide::Pr => record.stack = Some(project.clone()),
+                    RunSide::Main => record.main_stack = Some(project.clone()),
+                })
+                .await;
+            if noted {
                 Step::Done(())
             } else {
                 // The stack stays named, or goes down with a forgotten review.
-                env::note_stack(shared, &start.pr, project).await;
+                match side {
+                    RunSide::Pr => env::note_stack(shared, &start.pr, project).await,
+                    RunSide::Main => env::note_main_stack(shared, &start.pr, project).await,
+                }
                 Step::Stopped
             }
         }
@@ -1299,7 +1466,7 @@ async fn run_start(
         memory_mb: Some(memory_mb),
         labels: labels.clone(),
     };
-    let mounts: RunMounts = work::mounts(&usable.ctx, &usable.env);
+    let mounts: RunMounts = accepted.mounts.clone();
     // Named in the record before the first container exists: a crash after this leaves
     // objects the sweep finds by label.
     let live = SystemLive {
@@ -1307,8 +1474,9 @@ async fn run_start(
         at: now_unix(),
         keep: with_run(&shared, &pr, run_id, |run| run.keep).unwrap_or(false),
     };
+    let side = accepted.side;
     if !start
-        .update_record(|record| record.system.live = Some(live))
+        .update_record(|record| record_of(record, side).live = Some(live))
         .await
     {
         stopped_while_starting(&start).await;
@@ -1420,7 +1588,10 @@ async fn run_health(
                     .and_then(|p| mapped.get(&p.port))
                     .copied();
                 match host {
-                    Some(host) => super::system_http::check(shared, pr, host, path).await,
+                    Some(host) => {
+                        let side = side_of(shared, pr, id);
+                        super::system_http::check(shared, pr, side, host, path).await
+                    }
                     None => (false, "no answer".to_string()),
                 }
             }
@@ -1480,7 +1651,7 @@ async fn run_health(
             return;
         }
         if changed {
-            tell_system(shared, pr).await;
+            tell_run(shared, pr, id).await;
         }
         let every = shared.tests.health_every();
         tokio::select! {
@@ -1491,10 +1662,19 @@ async fn run_health(
     }
 }
 
+/// The folder of `side`'s system logs: main's below the pull request's.
+fn logs_dir(shared: &Shared, pr: &PrRef, side: RunSide) -> PathBuf {
+    let dir = shared.paths.system_logs_for(pr);
+    match side {
+        RunSide::Pr => dir,
+        RunSide::Main => dir.join("main"),
+    }
+}
+
 /// The log stream of every process and the `docker wait` of the start command.
 fn spawn_watchers(start: &Start, names: &SystemNames, project: Option<&str>, accepted: &Accepted) {
     let (shared, pr, id) = (&start.shared, &start.pr, start.run_id);
-    let dir = shared.paths.system_logs_for(pr);
+    let dir = logs_dir(shared, pr, accepted.side);
     let dir_ok = std::fs::create_dir_all(&dir).is_ok();
     let first_port = accepted
         .spec
@@ -1597,18 +1777,21 @@ fn take_bytes(
 /// Sends the pending lines of `process` as one `SystemLogs` batch, unless the system stopped.
 fn flush(shared: &Shared, pr: &PrRef, id: u64, process: &str, stop: &StopFlag) {
     let batch = with_run(shared, pr, id, |run| {
-        run.logs.get_mut(process).and_then(ProcessLog::batch)
+        run.logs
+            .get_mut(process)
+            .and_then(ProcessLog::batch)
+            .map(|batch| (run.side, batch))
     })
     .flatten();
     if stop.fired() {
         return;
     }
-    if let Some((first, lines, skipped)) = batch {
+    if let Some((side, (first, lines, skipped))) = batch {
         shared.publish(
             topics::TESTS,
             Event::SystemLogs {
                 pr: pr.clone(),
-                side: RunSide::Pr,
+                side,
                 process: process.to_string(),
                 first,
                 lines,
@@ -1706,7 +1889,7 @@ async fn stream_process(
     })
     .unwrap_or(false);
     if changed {
-        tell_system(&shared, &pr).await;
+        tell_run(&shared, &pr, id).await;
     }
 }
 
@@ -1759,15 +1942,19 @@ async fn wait_exit(
 /// clears the record's live system. The run's own stop is fired first, so its streams, wait
 /// and health end before anything is removed. Publishes nothing.
 async fn teardown_quiet(shared: &Shared, pr: &PrRef, id: u64) {
-    let Some((names, docker, recipe_hash, streams)) = with_run(shared, pr, id, |run| {
-        run.stop.fire();
-        (
-            run.names.clone(),
-            run.docker.clone(),
-            run.recipe_hash.clone(),
-            std::mem::take(&mut run.streams),
-        )
-    }) else {
+    let Some((side, names, project, docker, recipe_hash, streams)) =
+        with_run(shared, pr, id, |run| {
+            run.stop.fire();
+            (
+                run.side,
+                run.names.clone(),
+                run.project.clone(),
+                run.docker.clone(),
+                run.recipe_hash.clone(),
+                std::mem::take(&mut run.streams),
+            )
+        })
+    else {
         return;
     };
     tracing::debug!(pr = %pr, system = %names.base, recipe = %recipe_hash, "removing a system");
@@ -1775,10 +1962,33 @@ async fn teardown_quiet(shared: &Shared, pr: &PrRef, id: u64) {
         Some(docker) => Some(docker),
         None => env::docker_now(shared).await,
     };
-    if let Some(docker) = docker
-        && let Err(e) = remove_system(shared.test_exec.as_ref(), &docker, &names).await
+    if let Some(docker) = &docker
+        && let Err(e) = remove_system(shared.test_exec.as_ref(), docker, &names).await
     {
         tracing::warn!(error = %e, pr = %pr, "the system was not removed whole");
+    }
+    // Main's stack is its system's: it goes down with it, after the system that used it.
+    if side == RunSide::Main
+        && let Some(project) = project
+    {
+        match &docker {
+            Some(docker) => {
+                match container::stack_down(shared.test_exec.as_ref(), docker, &project).await {
+                    Ok(()) => {
+                        env::rewrite_record(shared, pr, |record| {
+                            if record.main_stack.as_deref() == Some(project.as_str()) {
+                                record.main_stack = None;
+                            }
+                        })
+                        .await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, pr = %pr, "cannot take main's stack down");
+                    }
+                }
+            }
+            None => tracing::warn!(pr = %pr, "no running engine to take main's stack down"),
+        }
     }
     // One deadline for every stream of the run, so a teardown never waits more than that.
     let deadline = tokio::time::Instant::now() + STREAM_FINISH_WAIT;
@@ -1800,16 +2010,24 @@ async fn teardown_quiet(shared: &Shared, pr: &PrRef, id: u64) {
         run.running_since = None;
     });
     env::rewrite_record(shared, pr, |record: &mut TestsRecord| {
-        record.system.live = None;
+        record_of(record, side).live = None;
     })
     .await;
 }
 
-/// The one teardown: the review's live system stops for `why` and is gone when this returns.
-/// Nothing happens when the review has no live system. A system whose start still runs (or
-/// a restart between its two halves) is stopped through that start, which tears down what it
-/// made; a teardown already under way is waited for.
-pub(super) async fn teardown(shared: &Shared, pr: &PrRef, why: StopWhy) {
+/// The review's activity, when it is a start or a restart of `side`'s system.
+fn system_activity(entry: &super::Entry, side: RunSide) -> Option<&super::Activity> {
+    entry
+        .activity
+        .as_ref()
+        .filter(|a| a.doing == Doing::System && entry.system_side == side)
+}
+
+/// The one teardown: the review's live system on `side` stops for `why` and is gone when this
+/// returns. Nothing happens when the side has no live system. A system whose start still runs
+/// (or a restart between its two halves) is stopped through that start, which tears down what
+/// it made; a teardown already under way is waited for.
+pub(super) async fn teardown(shared: &Shared, pr: &PrRef, side: RunSide, why: StopWhy) {
     enum Next {
         Gone,
         Wait,
@@ -1819,13 +2037,16 @@ pub(super) async fn teardown(shared: &Shared, pr: &PrRef, why: StopWhy) {
     let mut stopped_start = None;
     let id = loop {
         let next = shared.tests.with(pr, |entry| {
-            let Some(run) = entry.system.as_mut().filter(|run| run.state.is_live()) else {
+            // The review's system activity is a start or a restart: its stop ends it.
+            let starting = system_activity(entry, side).map(|a| a.stop.clone());
+            let Some(run) = slot_mut(entry, side)
+                .as_mut()
+                .filter(|run| run.state.is_live())
+            else {
                 return Next::Gone;
             };
-            // The review's system activity is a start or a restart: its stop ends it.
-            let starting = entry.activity.as_ref().filter(|a| a.doing == Doing::System);
-            if let Some(activity) = starting {
-                activity.stop.fire();
+            if let Some(stop) = starting {
+                stop.fire();
                 run.stop.fire();
                 stopped_start = Some(run.id);
                 return Next::Wait;
@@ -1851,7 +2072,7 @@ pub(super) async fn teardown(shared: &Shared, pr: &PrRef, why: StopWhy) {
     let Some(id) = id else {
         // A start this stopped ends `Stopped` by the reviewer: it is this `why`.
         let renamed = shared.tests.with(pr, |entry| {
-            let run = entry.system.as_mut()?;
+            let run = slot_mut(entry, side).as_mut()?;
             let ours = stopped_start.is_some()
                 && run.state
                     == SystemState::Stopped {
@@ -1860,26 +2081,24 @@ pub(super) async fn teardown(shared: &Shared, pr: &PrRef, why: StopWhy) {
             ours.then(|| run.state = SystemState::Stopped { why })
         });
         if renamed.is_some() {
-            tell_system(shared, pr).await;
+            tell_system(shared, pr, side).await;
         }
         return;
     };
-    tell_system(shared, pr).await;
+    tell_system(shared, pr, side).await;
     teardown_quiet(shared, pr, id).await;
     with_run(shared, pr, id, |run| {
         run.state = SystemState::Stopped { why };
         run.tearing = false;
     });
-    tell_system(shared, pr).await;
+    tell_system(shared, pr, side).await;
 }
 
 /// The run whose start or restart the review's activity is, if it is one.
 pub(super) fn starting_run(entry: &super::Entry) -> Option<u64> {
-    entry
-        .activity
-        .as_ref()
-        .filter(|a| a.doing == Doing::System)
-        .and(entry.system.as_ref())
+    let side = entry.system_side;
+    system_activity(entry, side)
+        .and(slot(entry, side))
         .filter(|run| run.state.is_live())
         .map(|run| run.id)
 }
@@ -1900,24 +2119,24 @@ pub(super) async fn closed_while_starting(shared: &Shared, pr: &PrRef, id: u64) 
         by_reviewer
     });
     if renamed == Some(true) {
-        tell_system(shared, pr).await;
+        tell_run(shared, pr, id).await;
     }
 }
 
 /// `StopSystem`: the view at once, `Stopping`, and the teardown in the background.
 pub(crate) async fn stop_system(shared: &Arc<Shared>, pr: &PrRef, side: RunSide) -> Outcome {
-    if side == RunSide::Main {
-        return refuse(MAIN_SYSTEM_LATER);
-    }
     if let Err(out) = super::active(shared, pr) {
         return out;
     }
     let stopping = shared.tests.with(pr, |entry| {
-        let run = entry.system.as_mut().filter(|run| run.state.is_live())?;
         // A start or a restart under way is stopped through its own stop: it tears down what
         // it made, and a restart starts nothing again.
-        if let Some(activity) = entry.activity.as_ref().filter(|a| a.doing == Doing::System) {
-            activity.stop.fire();
+        let starting = system_activity(entry, side).map(|a| a.stop.clone());
+        let run = slot_mut(entry, side)
+            .as_mut()
+            .filter(|run| run.state.is_live())?;
+        if let Some(stop) = starting {
+            stop.fire();
         }
         if run.state == SystemState::Stopping {
             return None;
@@ -1927,15 +2146,15 @@ pub(crate) async fn stop_system(shared: &Arc<Shared>, pr: &PrRef, side: RunSide)
         Some(())
     });
     if stopping.is_some() {
-        tell_system(shared, pr).await;
+        tell_system(shared, pr, side).await;
         let live = Live::new(&shared.tests);
         let (shared, pr) = (shared.clone(), pr.clone());
         tokio::spawn(async move {
             let _live = live;
-            teardown(&shared, &pr, StopWhy::Reviewer).await;
+            teardown(&shared, &pr, side, StopWhy::Reviewer).await;
         });
     }
-    reply(system_view(shared, pr).await)
+    reply(system_view(shared, pr, side).await)
 }
 
 /// `RestartSystem`.
@@ -1947,12 +2166,12 @@ pub(crate) async fn restart_system(
 ) -> Outcome {
     let accepted = match accept_start(shared, pr, side, recipe_hash, true).await {
         Ok(Accept::Start(accepted)) => *accepted,
-        Ok(Accept::Live) => return reply(system_view(shared, pr).await),
+        Ok(Accept::Live) => return reply(system_view(shared, pr, side).await),
         Err(out) => return out,
     };
-    let started = match super::begin(shared, pr, Doing::System, TestsPhase::Waiting) {
+    let started = match begin_system(shared, pr, side) {
         Ok(started) => started,
-        Err(refused) => return refused.outcome(pr),
+        Err(out) => return out,
     };
     restart(shared, pr, accepted, started, Restart::Always).await
 }
@@ -1975,8 +2194,9 @@ async fn restart(
     started: Started,
     when: Restart,
 ) -> Outcome {
+    let side = accepted.side;
     let (old, keep, down) = shared.tests.with(pr, |entry| {
-        let Some(run) = entry.system.as_mut() else {
+        let Some(run) = slot_mut(entry, side).as_mut() else {
             return (None, false, true);
         };
         // A stop that came after the request's checks is already tearing this run down.
@@ -1991,17 +2211,17 @@ async fn restart(
     });
     if down && when == Restart::OnlyLive {
         end_activity(shared, pr, started.id);
-        tell_system(shared, pr).await;
-        return reply(system_view(shared, pr).await);
+        tell_system(shared, pr, side).await;
+        return reply(system_view(shared, pr, side).await);
     }
     let Some(old) = old else {
         if let Err(out) = launch(shared, pr, accepted, keep, started).await {
             return out;
         }
-        return reply(system_view(shared, pr).await);
+        return reply(system_view(shared, pr, side).await);
     };
-    tell_system(shared, pr).await;
-    let view = system_view(shared, pr).await;
+    tell_system(shared, pr, side).await;
+    let view = system_view(shared, pr, side).await;
     let (shared, pr) = (shared.clone(), pr.clone());
     tokio::spawn(async move {
         teardown_quiet(&shared, &pr, old).await;
@@ -2023,7 +2243,7 @@ async fn restart(
                 run.tearing = false;
             });
             end_activity(&shared, &pr, id);
-            tell_system(&shared, &pr).await;
+            tell_system(&shared, &pr, side).await;
         }
     });
     reply(view)
@@ -2045,12 +2265,12 @@ pub(crate) async fn set_system_network(
     });
     if !live {
         env::update_record(shared, pr, |record| record.system.network = allowed).await;
-        tell_system(shared, pr).await;
-        return reply(system_view(shared, pr).await);
+        tell_system(shared, pr, RunSide::Pr).await;
+        return reply(system_view(shared, pr, RunSide::Pr).await);
     }
     let accepted = match accept_start(shared, pr, RunSide::Pr, recipe_hash, true).await {
         Ok(Accept::Start(accepted)) => *accepted,
-        Ok(Accept::Live) => return reply(system_view(shared, pr).await),
+        Ok(Accept::Live) => return reply(system_view(shared, pr, RunSide::Pr).await),
         Err(out) => return out,
     };
     network_restart(shared, pr, allowed, accepted).await
@@ -2064,9 +2284,9 @@ async fn network_restart(
     allowed: bool,
     accepted: Accepted,
 ) -> Outcome {
-    let started = match super::begin(shared, pr, Doing::System, TestsPhase::Waiting) {
+    let started = match begin_system(shared, pr, RunSide::Pr) {
         Ok(started) => started,
-        Err(refused) => return refused.outcome(pr),
+        Err(out) => return out,
     };
     env::update_record(shared, pr, |record| record.system.network = allowed).await;
     restart(shared, pr, accepted, started, Restart::OnlyLive).await
@@ -2109,10 +2329,7 @@ pub(crate) async fn send_endpoint(
     side: RunSide,
     endpoint: String,
 ) -> Outcome {
-    if side == RunSide::Main {
-        return refuse(MAIN_SYSTEM_LATER);
-    }
-    let view = system_view(shared, pr).await;
+    let view = system_view(shared, pr, side).await;
     let Some(listed) = view.endpoints.list.iter().find(|e| e.id == endpoint) else {
         return reviews::bad_request(format!("No endpoint {} in {pr}", shown_id(&endpoint)));
     };
@@ -2128,8 +2345,8 @@ pub(crate) async fn send_endpoint(
         return refuse(NOT_UP);
     };
     let request = send_request(&listed.endpoint, host_port);
-    let result = super::system_http::send(shared, pr, &endpoint, request).await;
-    store_send(shared, pr, result.clone()).await;
+    let result = super::system_http::send(shared, pr, side, &endpoint, request).await;
+    store_send(shared, pr, side, result.clone()).await;
     Outcome::Ok(Reply::Sent(Box::new(result)))
 }
 
@@ -2141,15 +2358,12 @@ pub(crate) async fn system_logs(
     process: &str,
     lines: u32,
 ) -> Outcome {
-    if side == RunSide::Main {
-        return refuse(MAIN_SYSTEM_LATER);
-    }
     if !valid_process(process) {
         return reviews::bad_request("invalid process id");
     }
     let wanted = (lines as usize).min(LOG_LINES_MAX);
     let found = shared.tests.with(pr, |entry| {
-        let run = entry.system.as_ref()?;
+        let run = slot(entry, side)?;
         Some(run.logs.get(process).map(|log| log.ring.tail(wanted)))
     });
     let (first, lines) = match found {
@@ -2171,9 +2385,9 @@ mod tests {
     use std::time::Duration;
 
     use clusia_core::system::{
-        LOG_BATCH_MAX, LOG_LINES_MAX, MAIN_SYSTEM_LATER, NEEDS_CONTAINER, NO_REVIEW_SYSTEM,
-        NO_SYSTEM, NOTHING_TO_FIX, SYSTEM_NOT_APPROVED, SYSTEM_STOPPING, ServiceState, StartStage,
-        StopWhy, SystemState, SystemSupport, off_loopback_text, state_detail,
+        LOG_BATCH_MAX, LOG_LINES_MAX, NEEDS_CONTAINER, NO_REVIEW_SYSTEM, NO_SYSTEM, NOTHING_TO_FIX,
+        SYSTEM_NOT_APPROVED, SYSTEM_STOPPING, ServiceState, StartStage, StopWhy, SystemState,
+        SystemSupport, off_loopback_text, state_detail,
     };
     use clusia_core::tests::{
         Approve, RECIPE_CHANGED, STEP_FORWARDER, STEP_SYSTEM, STEP_TESTS, StepPlace, StepState,
@@ -2226,7 +2440,7 @@ mod tests {
     #[tokio::test]
     async fn the_view_of_a_review_that_is_not_open_says_so() {
         let lab = cockpit_lab(vec![]);
-        let view = system_of(system(&lab.shared, &pr(99)).await);
+        let view = system_of(system(&lab.shared, &pr(99), RunSide::Pr).await);
         assert_eq!(view.state, SystemState::NotStarted);
         assert_eq!(
             view.support,
@@ -2241,24 +2455,24 @@ mod tests {
         let (lab, _api) = system_lab(vec![]).await;
         // Ready needs the plan ready, the forwarder built and STEP_SYSTEM approved.
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).support,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::Ready
         );
         set_recipe_without_system(&lab, 7);
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).support,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::NoSystem
         );
         set_recipe_runner_local(&lab, 7);
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).support,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::NeedsContainer
         );
         // The same section in a recipe the approval does not cover asks for that yes.
         with_system_recipe(&lab, 7);
         edit_recipe_start(&lab, 7, "cargo run -q --bin auth-api -- --port 8081");
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).support,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::NeedsApproval
         );
     }
@@ -2286,7 +2500,7 @@ mod tests {
         let again = plan_of(&lab, 7).await.system.unwrap();
         assert!(!again.approved);
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).support,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::NeedsApproval
         );
     }
@@ -2360,7 +2574,7 @@ mod tests {
         };
         assert_eq!(
             refused(call(hash.clone(), RunSide::Main).await),
-            MAIN_SYSTEM_LATER
+            clusia_core::cockpit::MAIN_FIRST
         );
         assert_eq!(
             refused(call("stale".into(), RunSide::Pr).await),
@@ -2406,13 +2620,13 @@ mod tests {
         // Approval arrived, the plan is ready, a new head arrives, the daemon refreshes: no
         // start.
         set_head(&lab, 7, "h2");
-        let _ = system_of(system(&lab.shared, &pr(7)).await);
+        let _ = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         let _ = crate::tests::get(&lab.shared, &pr(7)).await;
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert!(docker_calls(&lab, "create").is_empty());
         assert!(docker_calls(&lab, "network").is_empty());
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).state,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).state,
             SystemState::NotStarted
         );
     }
@@ -2473,9 +2687,12 @@ mod tests {
         let (lab, _api) = system_lab_without_health().await;
         start(&lab, false).await;
         until_state(&lab, |v| v.state == SystemState::Running).await;
-        assert_eq!(system_of(system(&lab.shared, &pr(7)).await).note, None);
+        assert_eq!(
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).note,
+            None
+        );
         edit_recipe_start(&lab, 7, "cargo run -q --bin auth-api -- --port 8081");
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert_eq!(v.state, SystemState::Running);
         assert_eq!(v.note.as_deref(), Some(OLDER_RECIPE_TEXT));
     }
@@ -2579,7 +2796,7 @@ mod tests {
                 .windows(2)
                 .any(|w| w[0] == "-p" && w[1] == "127.0.0.1::8080")
         );
-        let running = system_of(system(&lab.shared, &pr(7)).await);
+        let running = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         let host = running.ports[0].host_port.expect("a mapped port");
         assert_eq!(
             running.ports[0].url.as_deref(),
@@ -2901,7 +3118,7 @@ mod tests {
         };
         assert_eq!(tail.lines, ["ok red evil"]);
         // The file keeps the raw bytes, escapes included.
-        let view = system_of(system(&lab.shared, &pr(7)).await);
+        let view = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         let file = view.processes[0].log.clone().expect("a log file");
         let dir = lab.shared.paths.system_logs_for(&pr(7));
         assert!(std::path::Path::new(&file).starts_with(&dir), "{file}");
@@ -2931,7 +3148,10 @@ mod tests {
             "No process service:nope in the system of acme/widgets#7"
         );
         let main = system_logs(&lab.shared, &pr(7), RunSide::Main, "start", 10).await;
-        assert_eq!(refused(main), MAIN_SYSTEM_LATER);
+        let Outcome::Ok(Reply::SystemLogs(main)) = main else {
+            panic!("main's logs are a tail")
+        };
+        assert!(main.lines.is_empty(), "main's system never ran");
     }
 
     #[tokio::test]
@@ -3014,7 +3234,7 @@ mod tests {
             "torn down once"
         );
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).state,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).state,
             SystemState::Failed
         );
     }
@@ -3112,7 +3332,7 @@ mod tests {
         );
         assert!(!env::load(&lab.shared, &pr(7)).system.network);
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).state,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).state,
             SystemState::Running
         );
         drop(slot);
@@ -3339,7 +3559,7 @@ mod tests {
         assert!(!env::load(&lab.shared, &pr(7)).system.network);
         assert_eq!(docker_calls_after_create(&lab, "rm").len(), before);
         assert_eq!(
-            system_of(system(&lab.shared, &pr(7)).await).state,
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).state,
             SystemState::Running
         );
         // With the current hash: stored, restarted, the publish network connected.
@@ -3377,7 +3597,7 @@ mod tests {
     async fn the_record_of_a_restarted_daemon_shows_stopped_when_clusia_restarted() {
         let (lab, _api) = system_lab_without_health().await;
         set_record_live(&lab, 7, "h1");
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert_eq!(
             v.state,
             SystemState::Stopped {
@@ -3433,8 +3653,8 @@ mod tests {
         tokio::time::pause();
         start(&lab, false).await;
         until_state(&lab, |v| v.state == SystemState::Running).await;
-        teardown(&lab.shared, &pr(7), StopWhy::ReviewClosed).await;
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        teardown(&lab.shared, &pr(7), RunSide::Pr, StopWhy::ReviewClosed).await;
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert_eq!(
             v.state,
             SystemState::Stopped {
@@ -3442,7 +3662,7 @@ mod tests {
             }
         );
         let calls = lab.ran().len();
-        teardown(&lab.shared, &pr(7), StopWhy::ReviewClosed).await;
+        teardown(&lab.shared, &pr(7), RunSide::Pr, StopWhy::ReviewClosed).await;
         assert_eq!(lab.ran().len(), calls);
     }
 
@@ -3453,8 +3673,8 @@ mod tests {
         })
         .await;
         start(&lab, false).await;
-        teardown(&lab.shared, &pr(7), StopWhy::Shutdown).await;
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        teardown(&lab.shared, &pr(7), RunSide::Pr, StopWhy::Shutdown).await;
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert_eq!(
             v.state,
             SystemState::Stopped {
@@ -3477,7 +3697,7 @@ mod tests {
             } else {
                 crate::tests::shutdown(&lab.shared).await;
             }
-            let v = system_of(system(&lab.shared, &pr(7)).await);
+            let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
             assert_eq!(v.state, SystemState::Stopped { why }, "{why:?}");
             assert!(idle(&lab.shared, 7), "{why:?}");
         }
@@ -3491,7 +3711,7 @@ mod tests {
         .await;
         start(&lab, false).await;
         crate::tests::stop_all(&lab.shared, &pr(7), crate::turns::Why::User).await;
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert_eq!(
             v.state,
             SystemState::Stopped {
@@ -3514,7 +3734,7 @@ mod tests {
         );
         let lab = cockpit_lab(vec![answer]);
         generated(&lab, 7).await;
-        let view = system_of(system(&lab.shared, &pr(7)).await);
+        let view = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         // The invalid endpoint is dropped, the others kept in order, and the file is Clúsia's.
         assert_eq!(
             view.endpoints
@@ -3537,7 +3757,11 @@ mod tests {
         assert_eq!(plan_of(&lab, 7).await.system.unwrap().endpoints.len(), 2);
         // A new head makes the file stale; it is never rewritten by itself.
         set_head(&lab, 7, "h2");
-        assert!(system_of(system(&lab.shared, &pr(7)).await).endpoints.stale);
+        assert!(
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await)
+                .endpoints
+                .stale
+        );
     }
 
     #[tokio::test]
@@ -3607,7 +3831,7 @@ mod tests {
         write_endpoints_file(&lab.worktree(7), &stored()).unwrap();
         write_endpoints(&lab.shared, &pr(7)).await;
         settle_endpoints(&lab).await;
-        let v = system_of(system(&lab.shared, &pr(7)).await);
+        let v = system_of(system(&lab.shared, &pr(7), RunSide::Pr).await);
         assert!(
             v.endpoints
                 .failed

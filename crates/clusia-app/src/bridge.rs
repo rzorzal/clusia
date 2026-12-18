@@ -853,10 +853,12 @@ impl SystemTell {
     }
 
     /// The tell for a system event of the pull request's side; `None` for every other event,
-    /// main's log batches included.
+    /// main's views and log batches included.
     pub fn from_event(event: &Event) -> Option<SystemTell> {
         Some(match event.clone() {
-            Event::SystemChanged { pr, view } => SystemTell::Changed { pr, view },
+            Event::SystemChanged { pr, view } if view.side == RunSide::Pr => {
+                SystemTell::Changed { pr, view }
+            }
             Event::SystemLogs {
                 pr,
                 side: RunSide::Pr,
@@ -8906,6 +8908,16 @@ mod tests {
             })
         );
         assert_eq!(SystemTell::from_event(&logs(RunSide::Main)), None);
+        let mut main_view = view.clone();
+        main_view.side = RunSide::Main;
+        assert_eq!(
+            SystemTell::from_event(&Event::SystemChanged {
+                pr: pr.clone(),
+                view: Box::new(main_view),
+            }),
+            None,
+            "main's system never replaces the pull request's in the System sub-tab"
+        );
         assert_eq!(
             SystemTell::from_event(&Event::CockpitChanged {
                 pr: pr.clone(),

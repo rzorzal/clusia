@@ -88,7 +88,6 @@ async fn the_cockpit_is_served_through_the_wire() {
 #[tokio::test]
 async fn send_endpoint_is_served_through_the_wire() {
     use clusia_core::cockpit::RunSide;
-    use clusia_core::system::MAIN_SYSTEM_LATER;
 
     let daemon = TestDaemon::start().await;
     let mut client = daemon.client().await;
@@ -116,8 +115,9 @@ async fn send_endpoint_is_served_through_the_wire() {
     else {
         panic!("a send on main's side was not refused");
     };
-    assert_eq!(refusal.code, ErrorCode::InvalidState);
-    assert_eq!(refusal.message, MAIN_SYSTEM_LATER);
+    // Main's system lists the same endpoints: none for a review that is not open.
+    assert_eq!(refusal.code, ErrorCode::BadRequest);
+    assert_eq!(refusal.message, "No endpoint GET /health in acme/widgets#7");
     daemon.stop().await;
 }
 
@@ -146,6 +146,18 @@ async fn the_system_is_served_through_the_wire() {
         }
     );
     assert_eq!(view.state, SystemState::NotStarted);
+    // Main's system is served too, and says which side it is.
+    let Ok(Reply::System(main)) = client
+        .request(Command::GetSystem {
+            pr: pr("acme/widgets#7"),
+            side: RunSide::Main,
+        })
+        .await
+    else {
+        panic!("main's system view");
+    };
+    assert_eq!(main.side, RunSide::Main);
+    assert_eq!(main.support, view.support);
     for command in [
         Command::StopSystem {
             pr: pr("acme/widgets#7"),

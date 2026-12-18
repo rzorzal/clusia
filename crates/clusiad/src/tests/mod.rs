@@ -25,6 +25,8 @@ mod load_lab;
 mod loads;
 #[cfg(test)]
 mod main_lab;
+#[cfg(test)]
+mod main_system_lab;
 mod main_tree;
 pub(crate) mod recipe_file;
 pub(crate) mod recipe_turn;
@@ -46,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clusia_core::PrRef;
-use clusia_core::cockpit::CockpitActivity;
+use clusia_core::cockpit::{CockpitActivity, RunSide};
 use clusia_core::functions::FunctionsActivity;
 use clusia_core::system::StopWhy;
 use clusia_core::tests::{Approve, TestEngineInfo, TestScope, TestsPhase, TestsView};
@@ -212,6 +214,10 @@ pub(super) struct Entry {
     pub main_step_failures: BTreeMap<String, String>,
     /// The review's system: the live one, or the last one after it stopped or failed.
     pub system: Option<system::SystemRun>,
+    /// Main's system, kept as `system` is.
+    pub main_system: Option<system::SystemRun>,
+    /// The side whose start or restart a `Doing::System` activity is.
+    pub system_side: RunSide,
     /// Why the last endpoints turn failed, until the next one begins.
     pub endpoints_failed: Option<String>,
 }
@@ -915,9 +921,9 @@ pub(crate) fn windows_gone(shared: &Arc<Shared>) {
         if !still_gone {
             return;
         }
-        for (pr, _, keep) in system::live_systems(&shared) {
+        for (pr, side, _, keep) in system::live_systems(&shared) {
             if !keep {
-                system::teardown(&shared, &pr, StopWhy::AppQuit).await;
+                system::teardown(&shared, &pr, side, StopWhy::AppQuit).await;
             }
         }
     });
@@ -949,9 +955,9 @@ pub(crate) async fn clean_up(shared: &Shared, repo: Option<String>) -> Outcome {
             .collect(),
     };
     // A live system's containers carry the repository's labels: they would go with it.
-    if let Some((pr, _, _)) = system::live_systems(shared)
+    if let Some((pr, _, _, _)) = system::live_systems(shared)
         .into_iter()
-        .find(|(pr, _, _)| repos.iter().any(|(o, n)| pr.owner == *o && pr.repo == *n))
+        .find(|(pr, _, _, _)| repos.iter().any(|(o, n)| pr.owner == *o && pr.repo == *n))
     {
         return reviews::invalid_state(format!("Stop the system of {pr} first"));
     }
@@ -1036,9 +1042,12 @@ pub(crate) async fn stop_all(shared: &Shared, pr: &PrRef, why: Why) {
     if let Some(id) = stopped_start {
         system::closed_while_starting(shared, pr, id).await;
     }
-    // The system may use the stack's network and services: it goes first.
-    system::teardown(shared, pr, StopWhy::ReviewClosed).await;
+    // The system may use the stack's network and services: it goes first. Main's system
+    // takes its own stack down with it.
+    system::teardown(shared, pr, RunSide::Pr, StopWhy::ReviewClosed).await;
+    system::teardown(shared, pr, RunSide::Main, StopWhy::ReviewClosed).await;
     env::take_stack_down(shared, pr).await;
+    env::take_main_stack_down(shared, pr).await;
     shared.tests.with(pr, |entry| {
         entry.services_ready = None;
         entry.stack = None;
@@ -1062,11 +1071,17 @@ pub(crate) fn forget(shared: &Shared, pr: &PrRef) {
     if let Some(copilot) = removed.as_ref().and_then(|entry| entry.copilot.as_ref()) {
         copilot.fire(Why::Ended);
     }
-    if let Some(run) = removed
-        .and_then(|entry| entry.system)
-        .filter(|run| run.state.is_live())
-    {
+    let runs = removed
+        .map(|entry| [entry.system, entry.main_system])
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut main_stack = None;
+    for run in runs.filter(|run| run.state.is_live()) {
         run.stop.fire();
+        if run.side == RunSide::Main {
+            main_stack = run.project.clone();
+        }
         system::teardown_later(shared, run.names);
     }
     remove_folder(&shared.paths.system_logs_for(pr));
@@ -1084,6 +1099,10 @@ pub(crate) fn forget(shared: &Shared, pr: &PrRef) {
     }
     remove_runs(&shared.paths.test_runs_for(pr));
     if let Some(project) = record.stack {
+        env::take_down_later(shared, project);
+    }
+    let main_stacks = record.main_stack.into_iter().chain(main_stack);
+    for project in main_stacks.collect::<std::collections::BTreeSet<_>>() {
         env::take_down_later(shared, project);
     }
     let head = record.env.map(|env| env.head).unwrap_or_default();
@@ -1266,10 +1285,11 @@ pub(crate) async fn shutdown(shared: &Shared) {
     {
         tracing::warn!("stopping with test activities still running after {SHUTDOWN_WAIT:?}");
     }
-    for (pr, _, _) in system::live_systems(shared) {
-        system::teardown(shared, &pr, StopWhy::Shutdown).await;
+    for (pr, side, _, _) in system::live_systems(shared) {
+        system::teardown(shared, &pr, side, StopWhy::Shutdown).await;
     }
     for (pr, _) in recorded(shared) {
         env::take_stack_down(shared, &pr).await;
+        env::take_main_stack_down(shared, &pr).await;
     }
 }

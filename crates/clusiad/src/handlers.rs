@@ -297,12 +297,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
             crate::tests::run_cases(shared, &pr, scope, seen).await
         }
         Command::GetCockpit { pr } => crate::tests::cockpit(shared, &pr).await,
-        Command::GetSystem { pr, side } => match side {
-            clusia_core::cockpit::RunSide::Pr => crate::tests::system(shared, &pr).await,
-            clusia_core::cockpit::RunSide::Main => {
-                crate::reviews::invalid_state(clusia_core::system::MAIN_SYSTEM_LATER)
-            }
-        },
+        Command::GetSystem { pr, side } => crate::tests::system(shared, &pr, side).await,
         Command::StartSystem {
             pr,
             side,

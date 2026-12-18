@@ -12,8 +12,8 @@ use clusia_core::cockpit::{
     CockpitActivity, MainPhase, MainRecord, MainView, SERVICES_ON_MAIN, main_recipe_hash,
 };
 use clusia_core::tests::{
-    Approval, Approve, Ecosystem, EnvState, RECIPE_CHANGED, RunnerKind, STEP_TESTS, SetupPlan,
-    StepState, TestsPhase,
+    Approval, Approve, Ecosystem, EnvState, RECIPE_CHANGED, RunnerKind, STEP_SYSTEM, STEP_TESTS,
+    SetupPlan, StepState, TestsPhase,
 };
 use clusia_git::{ensure_worktree, merge_base, remove_worktree, repo_of_worktree};
 use clusia_protocol::{Outcome, Reply};
@@ -254,7 +254,11 @@ pub(super) async fn main_state_of(shared: &Shared, pr: &PrRef, snap: &Snapshot) 
         match &snap.recipe {
             RecipeState::Missing => Some(NO_RECIPE.to_string()),
             RecipeState::Problem(message) => Some(message.clone()),
-            RecipeState::Valid { recipe, .. } if recipe.services.is_some() => {
+            // Main's system brings the services up in a project of its own; nothing else on
+            // main can use them.
+            RecipeState::Valid { recipe, .. }
+                if recipe.services.is_some() && recipe.system.is_none() =>
+            {
                 Some(SERVICES_ON_MAIN.to_string())
             }
             RecipeState::Valid { .. } => record
@@ -366,7 +370,9 @@ pub(crate) async fn open_main(shared: &Arc<Shared>, pr: &PrRef) -> Outcome {
     match &snap.recipe {
         RecipeState::Missing => return reviews::invalid_state(NO_RECIPE),
         RecipeState::Problem(message) => return reviews::invalid_state(message.clone()),
-        RecipeState::Valid { recipe, .. } if recipe.services.is_some() => {
+        RecipeState::Valid { recipe, .. }
+            if recipe.services.is_some() && recipe.system.is_none() =>
+        {
             return reviews::invalid_state(SERVICES_ON_MAIN);
         }
         RecipeState::Valid { .. } => {}
@@ -421,18 +427,22 @@ pub(crate) async fn prepare_main(
     if main_hash != plan.recipe_hash {
         return reviews::invalid_state(RECIPE_CHANGED);
     }
+    // Main's SYSTEM section is approved here too, with the rest of main's plan.
+    let system = plan.system.as_ref().map(|_| STEP_SYSTEM.to_string());
     let wanted: BTreeSet<String> = match &approve {
         Approve::All => plan
             .steps
             .iter()
             .map(|step| step.id.clone())
             .chain([STEP_TESTS.to_string()])
+            .chain(system.clone())
             .collect(),
         Approve::Steps(ids) => {
-            if let Some(unknown) = ids
-                .iter()
-                .find(|id| *id != STEP_TESTS && !plan.steps.iter().any(|s| s.id == **id))
-            {
+            if let Some(unknown) = ids.iter().find(|id| {
+                *id != STEP_TESTS
+                    && Some(*id) != system.as_ref()
+                    && !plan.steps.iter().any(|s| s.id == **id)
+            }) {
                 return reviews::invalid_state(format!(
                     "There is no step {unknown} in the setup plan"
                 ));
