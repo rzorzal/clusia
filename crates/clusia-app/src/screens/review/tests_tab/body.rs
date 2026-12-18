@@ -259,7 +259,7 @@ pub(super) fn body_view(i: &Inputs) -> Shape {
         _ if model.sub == SubTab::Cockpit => Shape::Cockpit,
         _ => Shape::Auto {
             sub: model.sub,
-            bar: (model.sub == SubTab::Functions).then(|| bar_label(view)),
+            bar: matches!(model.sub, SubTab::Functions | SubTab::System).then(|| bar_label(view)),
         },
     }
 }
@@ -305,7 +305,7 @@ pub(super) fn on_stop(
         .sent(TestsAskKind::Stop);
 }
 
-pub(super) fn on_edit_recipe(
+pub(in crate::screens::review::tests_tab) fn on_edit_recipe(
     activate: On<Activate>,
     buttons: Query<&EditRecipe>,
     tabs: Res<ReviewTabs>,
@@ -361,7 +361,7 @@ fn on_open_cockpit(
     let Some(model) = tests.0.get_mut(pr) else {
         return;
     };
-    if matches!(model.sub, SubTab::Auto | SubTab::Functions) {
+    if matches!(model.sub, SubTab::Auto | SubTab::Functions | SubTab::System) {
         model.last_sub = model.sub;
     }
     model.sub = SubTab::Cockpit;
@@ -390,7 +390,7 @@ fn on_sub_tab(
     };
     let model = models.0.entry(pr.clone()).or_default();
     if model.sub != *sub {
-        if matches!(*sub, SubTab::Auto | SubTab::Functions) {
+        if matches!(*sub, SubTab::Auto | SubTab::Functions | SubTab::System) {
             model.last_sub = *sub;
         }
         model.sub = *sub;
@@ -778,6 +778,7 @@ fn auto(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, sub: SubTab, bar: Option<&
             for (which, label) in [
                 (SubTab::Auto, "Auto Tests"),
                 (SubTab::Functions, "Run Function tests"),
+                (SubTab::System, "System"),
             ] {
                 tabs.spawn((
                     segment(fonts, label, sub == which),
@@ -805,6 +806,10 @@ fn auto(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, sub: SubTab, bar: Option<&
             ));
         });
     });
+    if sub == SubTab::System {
+        super::system::frame::draw_body(p, fonts, pr);
+        return;
+    }
     if sub == SubTab::Functions {
         p.spawn((
             Node {
@@ -1274,7 +1279,7 @@ mod tests {
         assert!(!testing::shows(&mut app, "comes next"));
         assert_eq!(testing::count::<functions::FunctionsBody>(&mut app), 1);
         assert_eq!(testing::count::<TopRegion>(&mut app), 0);
-        assert_eq!(testing::count::<SubTabButton>(&mut app), 2, "the tabs stay");
+        assert_eq!(testing::count::<SubTabButton>(&mut app), 3, "the tabs stay");
         let auto = testing::find::<SubTabButton>(&mut app, |b| b.sub == SubTab::Auto);
         testing::activate(&mut app, auto);
         testing::settle(&mut app);

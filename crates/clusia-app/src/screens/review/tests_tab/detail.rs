@@ -408,7 +408,7 @@ pub(super) fn update_live_log(models: Res<TestsModels>, mut logs: Query<(&LiveLo
 /// How far the live log's block could scroll when it was last laid out. A block scrolled to
 /// that end follows the end as lines arrive; one the reviewer scrolled up keeps its place.
 #[derive(Component, Default)]
-pub(super) struct LogEnd(f32);
+pub(in crate::screens::review::tests_tab) struct LogEnd(f32);
 
 /// Where the scroll goes when the block's end moves from `was` to `max`.
 fn followed(pos: f32, was: f32, max: f32) -> f32 {
@@ -417,7 +417,9 @@ fn followed(pos: f32, was: f32, max: f32) -> f32 {
 
 /// Layout updates a node's content size without marking it changed, so every live block is read
 /// each frame (there is one while a run goes or a step sets up).
-pub(super) fn follow_log(mut blocks: Query<(&mut LogEnd, &mut ScrollPosition, &ComputedNode)>) {
+pub(in crate::screens::review::tests_tab) fn follow_log(
+    mut blocks: Query<(&mut LogEnd, &mut ScrollPosition, &ComputedNode)>,
+) {
     for (mut end, mut pos, node) in &mut blocks {
         let max = ((node.content_size().y - node.size().y) * node.inverse_scale_factor).max(0.0);
         let y = followed(pos.0.y, end.0, max);

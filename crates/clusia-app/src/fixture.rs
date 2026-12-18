@@ -31,12 +31,17 @@ use clusia_core::story::{
     Chip, RemovedStep, Step, StepHistory, StorySpec, StoryUseCase, StoryVersion, StoryVersionState,
     Tone,
 };
+use clusia_core::system::{
+    Endpoint, EndpointView, EndpointsView, HealthCheck, HttpMethod, LogTail, PortView, ProcessView,
+    SendResult, ServiceState, ServiceView, SystemFailure, SystemPlan, SystemPort, SystemSpecView,
+    SystemState, SystemSupport, SystemView, curl_command, port_url, service_text,
+};
 use clusia_core::tests::{
     ACTIVITY_WRITING, DiskItem, DiskKind, DiskReport, Ecosystem, Engine, EngineKind, EnvState,
     Existing, NearTest, NearWhy, PlanCommand, PlanStep, RecipeProposal, RecipeSummary, RepoSignals,
-    ResultsFormat, RunOutcome, RunnerChoice, RunnerKind, STEP_IMAGE, STEP_SERVICES, STEP_STACK,
-    SetupPlan, StepPlace, StepState, TestCaseResult, TestEngineInfo, TestRun, TestScope,
-    TestStatus, TestsPhase, TestsView, Totals,
+    ResultsFormat, RunOutcome, RunnerChoice, RunnerKind, STEP_FORWARDER, STEP_IMAGE, STEP_SERVICES,
+    STEP_STACK, SetupPlan, StepPlace, StepState, TestCaseResult, TestEngineInfo, TestRun,
+    TestScope, TestStatus, TestsPhase, TestsView, Totals,
 };
 use clusia_core::time::civil_from_days;
 use clusia_core::{
@@ -699,6 +704,10 @@ pub enum DemoTests {
     SetupFailed,
     Functions,
     Config,
+    /// `Functions` with a system in the recipe, approved, its forwarder built.
+    System,
+    /// `Functions` with a system the reviewer has not approved yet, and a step to set up.
+    SystemSetup,
 }
 
 /// The image the demo recipe builds (the mockup's tag).
@@ -982,7 +991,9 @@ pub fn demo_tests(now: i64, state: DemoTests) -> TestsView {
         | DemoTests::Stale
         | DemoTests::Proposal
         | DemoTests::Functions
-        | DemoTests::Config => {
+        | DemoTests::Config
+        | DemoTests::System
+        | DemoTests::SystemSetup => {
             view.phase = TestsPhase::Ready;
             view.env = Some(demo_tests_env(now));
             view.recipe = Some(demo_tests_recipe(state == DemoTests::Proposal, &[]));
@@ -1020,9 +1031,309 @@ pub fn demo_tests(now: i64, state: DemoTests) -> TestsView {
                     at: now - 120,
                 });
             }
+            if let (DemoTests::System | DemoTests::SystemSetup, Some(plan)) =
+                (state, view.plan.as_mut())
+            {
+                let setup = state == DemoTests::SystemSetup;
+                plan.system = Some(demo_system_plan(!setup));
+                if setup {
+                    plan.steps.push(
+                        demo_setup_steps(StepState::Missing, false)
+                            .into_iter()
+                            .find(|s| s.id == STEP_STACK)
+                            .expect("the stack step"),
+                    );
+                    plan.ready = false;
+                }
+            }
+            if let (DemoTests::System | DemoTests::SystemSetup, Some(recipe)) =
+                (state, view.recipe.as_mut())
+            {
+                recipe.runner = RunnerChoice::Container;
+                recipe.services = vec!["postgres".into()];
+            }
         }
     }
     view
+}
+
+/// The states of the System sub-tab the demo can stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoSystem {
+    Idle,
+    Running,
+    Unhealthy,
+    /// Not approved yet: the setup plan asks first.
+    Setup,
+}
+
+const SYSTEM_START: &str = "cargo run -q --bin auth-api -- --port 8080";
+const SYSTEM_HEALTH: &str = "GET /health on api";
+const SYSTEM_HOST_PORTS: [u16; 2] = [49152, 49153];
+
+fn demo_system_ports() -> Vec<SystemPort> {
+    vec![
+        SystemPort {
+            name: "api".into(),
+            port: 8080,
+            path: "/".into(),
+        },
+        SystemPort {
+            name: "admin".into(),
+            port: 9090,
+            path: "/admin".into(),
+        },
+    ]
+}
+
+fn demo_system_env() -> BTreeMap<String, String> {
+    [
+        (
+            "DATABASE_URL".to_string(),
+            "postgres://test:test@postgres/auth".to_string(),
+        ),
+        ("RUST_LOG".to_string(), "info".to_string()),
+    ]
+    .into()
+}
+
+/// The endpoints the demo pull request changes, as the agent read them from the diff.
+fn demo_endpoints() -> Vec<Endpoint> {
+    vec![
+        Endpoint {
+            method: HttpMethod::Post,
+            path: "/oauth/token".into(),
+            port: "api".into(),
+            why: "Refresh now goes through the shared queue; concurrent callers wait for one exchange.".into(),
+            new: false,
+            headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            )]),
+            body: Some("grant_type=refresh_token&refresh_token=fake_rt_7c2e".into()),
+            params: BTreeMap::new(),
+        },
+        Endpoint {
+            method: HttpMethod::Get,
+            path: "/oauth/status".into(),
+            port: "api".into(),
+            why: "New: reports the queue length and the last exchange.".into(),
+            new: true,
+            headers: BTreeMap::new(),
+            body: None,
+            params: BTreeMap::new(),
+        },
+        Endpoint {
+            method: HttpMethod::Delete,
+            path: "/oauth/token/{id}".into(),
+            port: "api".into(),
+            why: "Revoking now also drops queued waiters for that token.".into(),
+            new: false,
+            headers: BTreeMap::new(),
+            body: None,
+            params: BTreeMap::from([("id".to_string(), "fake_tok_1".to_string())]),
+        },
+    ]
+}
+
+/// The SYSTEM section of the demo recipe's setup plan, approved or not; its forwarder is built.
+fn demo_system_plan(approved: bool) -> SystemPlan {
+    SystemPlan {
+        steps: vec![PlanStep {
+            id: STEP_FORWARDER.into(),
+            title: "Build Clúsia's port forwarder".into(),
+            command: "docker build -t clusia/forwarder:1 -".into(),
+            place: StepPlace::Host,
+            network: false,
+            hint: None,
+            state: StepState::Done,
+            approved: true,
+        }],
+        start: SYSTEM_START.into(),
+        health: Some("GET /health on api, every 1 s, 60 s at most".into()),
+        ports: demo_system_ports(),
+        env: demo_system_env(),
+        services: vec!["postgres".into()],
+        network: false,
+        endpoints: demo_endpoints().iter().map(Endpoint::id).collect(),
+        approved,
+        blocked: None,
+    }
+}
+
+/// The system of the demo review in one of the mockups' states, at `HEAD_SHA`; `now` is Unix
+/// seconds.
+pub fn demo_system(now: i64, state: DemoSystem) -> SystemView {
+    let mut view = SystemView::new(HEAD_SHA);
+    view.support = match state {
+        DemoSystem::Setup => SystemSupport::NeedsApproval,
+        _ => SystemSupport::Ready,
+    };
+    view.spec = Some(SystemSpecView {
+        start: SYSTEM_START.into(),
+        note: Some("First start builds the app in the container: about 2 min.".into()),
+        ports: demo_system_ports(),
+        health: Some(SYSTEM_HEALTH.into()),
+        health_timeout_secs: Some(60),
+        services: vec!["postgres".into()],
+        env: demo_system_env(),
+    });
+    let live = matches!(state, DemoSystem::Running | DemoSystem::Unhealthy);
+    view.ports = demo_system_ports()
+        .into_iter()
+        .zip(SYSTEM_HOST_PORTS)
+        .map(|(p, host)| {
+            let host_port = live.then_some(host);
+            let mut port = PortView {
+                name: p.name,
+                port: p.port,
+                path: p.path,
+                host_port,
+                url: None,
+            };
+            port.url = port_url(&port);
+            port
+        })
+        .collect();
+    view.services = vec![ServiceView {
+        name: "postgres".into(),
+        state: match state {
+            DemoSystem::Running => ServiceState::Up,
+            DemoSystem::Unhealthy => ServiceState::Exited { code: Some(1) },
+            DemoSystem::Idle | DemoSystem::Setup => ServiceState::NotStarted,
+        },
+    }];
+    view.endpoints = EndpointsView {
+        list: demo_endpoints()
+            .into_iter()
+            .map(|e| EndpointView {
+                id: e.id(),
+                curl: live.then(|| curl_command(&e, SYSTEM_HOST_PORTS[0])),
+                last: None,
+                endpoint: e,
+            })
+            .collect(),
+        written_head: Some(HEAD_SHA.into()),
+        ..EndpointsView::default()
+    };
+    if live {
+        view.started_head = Some(HEAD_SHA.into());
+        view.processes = vec![
+            ProcessView {
+                id: "start".into(),
+                label: "api".into(),
+                last: 6,
+                log: None,
+            },
+            ProcessView {
+                id: "service:postgres".into(),
+                label: "postgres".into(),
+                last: 6,
+                log: None,
+            },
+        ];
+    }
+    match state {
+        DemoSystem::Idle | DemoSystem::Setup => {}
+        DemoSystem::Running => {
+            view.state = SystemState::Running;
+            view.running_since = Some(now - 150);
+            view.health = Some(HealthCheck {
+                ok: true,
+                result: "200".into(),
+                at: now - 1,
+                failing_since: None,
+            });
+            view.endpoints.list[0].last = Some(demo_send_result("POST /oauth/token", now - 5));
+        }
+        DemoSystem::Unhealthy => {
+            view.state = SystemState::Unhealthy;
+            view.running_since = Some(now - 90);
+            view.health = Some(HealthCheck {
+                ok: false,
+                result: "503".into(),
+                at: now - 1,
+                failing_since: Some(now - 60),
+            });
+            view.failure = Some(SystemFailure {
+                command: "docker compose -p clusia-clusia-123 up -d postgres".into(),
+                place: StepPlace::Host,
+                exit_code: Some(1),
+                message: format!(
+                    "postgres {}",
+                    service_text(&ServiceState::Exited { code: Some(1) })
+                ),
+                process: Some("service:postgres".into()),
+                tail: demo_postgres_lines().join("\n"),
+            });
+        }
+    }
+    view
+}
+
+fn demo_postgres_lines() -> Vec<String> {
+    [
+        "The files belonging to this database system will be owned by user \"postgres\".",
+        "initdb: error: directory \"/var/lib/postgresql/data\" exists but is not empty",
+        "initdb: hint: If you want to create a new database system, either remove or empty",
+        "the directory \"/var/lib/postgresql/data\" or run initdb with an argument other than",
+        "\"/var/lib/postgresql/data\".",
+        "postgres exited with code 1",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// The log of one process of the demo system, numbered from 1: the app's start, or postgres
+/// failing; an unknown process has no lines.
+pub fn demo_system_logs(process: &str) -> LogTail {
+    let lines = match process {
+        "start" => [
+            "12:01:04 INFO auth_api: connected to postgres",
+            "12:01:04 INFO auth_api: listening on 0.0.0.0:8080",
+            "12:01:05 INFO health: GET /health 200 1ms",
+            "12:02:41 INFO token: POST /oauth/token grant=refresh_token",
+            "12:02:41 INFO queue: 1 waiter, starting exchange",
+            "12:02:41 INFO token: exchange done in 34ms, 200",
+        ]
+        .map(String::from)
+        .to_vec(),
+        "service:postgres" => demo_postgres_lines(),
+        _ => Vec::new(),
+    };
+    LogTail {
+        process: process.into(),
+        first: 1,
+        lines,
+    }
+}
+
+/// What a Send of `endpoint` (`<METHOD> <path>`) to the demo system answers, at `at`.
+pub fn demo_send_result(endpoint: &str, at: i64) -> SendResult {
+    let found = demo_endpoints().into_iter().find(|e| e.id() == endpoint);
+    let method = found.as_ref().map_or(HttpMethod::Get, |e| e.method);
+    let path = found
+        .as_ref()
+        .map_or_else(|| "/".to_string(), clusia_core::system::endpoint_target);
+    let body = if method == HttpMethod::Post {
+        r#"{"access_token":"fake_at_91d0","expires_in":3600}"#
+    } else {
+        r#"{"queue":0}"#
+    };
+    SendResult {
+        endpoint: endpoint.into(),
+        method,
+        url: format!("http://127.0.0.1:{}{path}", SYSTEM_HOST_PORTS[0]),
+        status: Some(200),
+        reason: Some("OK".into()),
+        took_ms: 38,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.into(),
+        body_bytes: 214,
+        truncated: false,
+        error: None,
+        at,
+    }
 }
 
 /// The twelve results the demo's running scene has so far.
@@ -4779,6 +5090,107 @@ mod tests {
         assert!(code.text.len() <= clusia_core::functions::DRIVER_MAX_BYTES);
     }
     use super::*;
+
+    #[test]
+    fn the_demo_system_holds_together() {
+        use clusia_core::system::{ServiceState, SystemState, SystemSupport};
+        let now = 1_790_000_000;
+        for state in [
+            DemoSystem::Idle,
+            DemoSystem::Running,
+            DemoSystem::Unhealthy,
+            DemoSystem::Setup,
+        ] {
+            let v = demo_system(now, state);
+            assert_eq!(v.head, HEAD_SHA);
+            let text = format!("{v:?}");
+            for owner in text.split("github.com/").skip(1) {
+                assert!(owner.starts_with("rzorzal/") || owner.starts_with("acme/"));
+            }
+            assert!(!text.contains("http://") || text.contains("127.0.0.1"));
+        }
+        let idle = demo_system(now, DemoSystem::Idle);
+        assert_eq!(idle.state, SystemState::NotStarted);
+        assert!(idle.ports.iter().all(|p| p.host_port.is_none()));
+        assert!(idle.endpoints.list.iter().all(|e| e.curl.is_none()));
+        let running = demo_system(now, DemoSystem::Running);
+        assert_eq!(running.running_since, Some(now - 150));
+        assert_eq!(
+            running
+                .ports
+                .iter()
+                .map(|p| p.host_port)
+                .collect::<Vec<_>>(),
+            [Some(49152), Some(49153)]
+        );
+        assert!(
+            running
+                .endpoints
+                .list
+                .iter()
+                .all(|e| e.curl.as_deref().is_some_and(|c| c.starts_with("curl ")))
+        );
+        let post = &running.endpoints.list[0];
+        assert_eq!(post.id, "POST /oauth/token");
+        assert_eq!(
+            post.last.as_ref().map(|l| l.body.as_str()),
+            Some(r#"{"access_token":"fake_at_91d0","expires_in":3600}"#)
+        );
+        let unhealthy = demo_system(now, DemoSystem::Unhealthy);
+        assert_eq!(
+            unhealthy.services[0].state,
+            ServiceState::Exited { code: Some(1) }
+        );
+        let failure = unhealthy.failure.as_ref().unwrap();
+        assert_eq!(failure.place, StepPlace::Host);
+        assert_eq!(failure.exit_code, Some(1));
+        assert_eq!(failure.process.as_deref(), Some("service:postgres"));
+        assert_eq!(
+            unhealthy.health.as_ref().and_then(|h| h.failing_since),
+            Some(now - 60)
+        );
+        let setup = demo_system(now, DemoSystem::Setup);
+        assert_eq!(setup.support, SystemSupport::NeedsApproval);
+        assert_eq!(
+            setup
+                .endpoints
+                .list
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "POST /oauth/token",
+                "GET /oauth/status",
+                "DELETE /oauth/token/{id}"
+            ]
+        );
+        let system = demo_tests(now, DemoTests::System);
+        let plan = system.plan.as_ref().unwrap();
+        let section = plan.system.as_ref().unwrap();
+        assert!(section.approved && plan.ready);
+        assert_eq!(section.steps[0].id, STEP_FORWARDER);
+        assert_eq!(section.steps[0].state, StepState::Done);
+        let setup = demo_tests(now, DemoTests::SystemSetup);
+        let plan = setup.plan.as_ref().unwrap();
+        let section = plan.system.as_ref().unwrap();
+        assert!(!section.approved);
+        assert_eq!(section.steps[0].state, StepState::Done);
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.id == STEP_STACK && s.state == StepState::Missing)
+        );
+        assert_eq!(section.endpoints.len(), 3);
+        assert_eq!(demo_system_logs("start").lines.len(), 6);
+        assert_eq!(
+            demo_system_logs("service:postgres")
+                .lines
+                .last()
+                .map(String::as_str),
+            Some("postgres exited with code 1")
+        );
+        assert!(demo_system_logs("other").lines.is_empty());
+    }
     use crate::testing::NOW;
     use clusia_core::checks::anchor_in_diff;
 
