@@ -66,6 +66,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
             let list = match filter {
                 PrFilter::Assigned => prs.assigned.clone(),
                 PrFilter::Mine => prs.mine.clone(),
+                PrFilter::Related => prs.related.clone(),
             };
             Outcome::Ok(Reply::Prs(list))
         }
@@ -449,7 +450,7 @@ pub(crate) async fn set_config_value(shared: &Shared, key: String, raw: String) 
     *config = updated;
     // A new host or sign-in method may change what the token resolves to; without a token
     // the loop would otherwise sit out its idle retry.
-    let resync = key.starts_with("github.");
+    let resync = key.starts_with("github.") || key == "lists.include_team_requests";
     shared.publish(
         topics::CONFIG,
         Event::ConfigChanged {

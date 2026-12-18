@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 
 use clusia_core::time::parse_rfc3339;
-use clusia_core::{ListSort, PrRef, PrSummary, ReviewState};
+use clusia_core::{Attention, ListSort, MyVerdict, PrRef, PrSummary, ReviewState};
 use clusia_protocol::ReviewSummary;
 
 /// A list entry: an open pull request or a saved review, so both lists share one pipeline.
@@ -36,6 +36,64 @@ impl<'a> Entry<'a> {
             Entry::Review(r) => r.updated_at,
         }
     }
+
+    /// When my review was requested, else [`Entry::updated`].
+    pub fn requested(&self) -> i64 {
+        match self {
+            Entry::Pr(p) => p
+                .requested_at
+                .as_deref()
+                .and_then(parse_rfc3339)
+                .unwrap_or_else(|| self.updated()),
+            Entry::Review(_) => self.updated(),
+        }
+    }
+
+    fn draft(&self) -> bool {
+        matches!(self, Entry::Pr(p) if p.draft)
+    }
+
+    /// Assigned's groups: requests (mine and my teams'), then my recent reviews.
+    fn group(&self) -> u8 {
+        match self {
+            Entry::Pr(p) if matches!(p.attention, Attention::Reviewed { .. }) => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Assigned's order on top of the chosen sort: requests before my recent reviews, and drafts
+/// after the others within each.
+pub fn arrange_assigned(v: &mut [Entry]) {
+    v.sort_by_key(|e| (e.group(), e.draft()));
+}
+
+/// What a row of Assigned says about why it is there: `team · core`, `you approved`.
+pub fn attention_note(p: &PrSummary) -> Option<String> {
+    match &p.attention {
+        Attention::Requested => None,
+        Attention::Team { slug } => Some(format!("team · {slug}")),
+        Attention::Reviewed { verdict, .. } => Some(
+            match verdict {
+                MyVerdict::Approved => "you approved",
+                MyVerdict::ChangesRequested => "you requested changes",
+                MyVerdict::Commented => "you commented",
+                MyVerdict::Dismissed => "your review was dismissed",
+            }
+            .to_string(),
+        ),
+    }
+}
+
+/// The head moved after my review.
+pub fn has_new_commits(p: &PrSummary) -> bool {
+    matches!(
+        p.attention,
+        Attention::Reviewed {
+            new_commits: true,
+            ..
+        }
+    )
 }
 
 /// Reviews kept for later (they appear in the Saved lists).
@@ -66,6 +124,7 @@ pub fn matches(e: &Entry, query: &str, repo: &str) -> bool {
 
 pub fn sort_entries(v: &mut [Entry], sort: ListSort) {
     match sort {
+        ListSort::Requested => v.sort_by_key(|e| Reverse(e.requested())),
         ListSort::Updated => v.sort_by_key(|e| Reverse(e.updated())),
         ListSort::Oldest => v.sort_by_key(|e| e.updated()),
         ListSort::Repository => v.sort_by(|a, b| {
@@ -101,7 +160,18 @@ pub struct RepoChip {
     pub selected: bool,
 }
 
-/// "All" plus one chip per repository, A–Z by short name. No chips for fewer than two
+/// `selected` when one of `prs` is in that repository, else `""` (every repository): a saved
+/// repository whose pull requests have all closed would otherwise leave every list empty.
+pub fn active_repo<'a, 's>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &'s str) -> &'s str {
+    if selected.is_empty() || prs.into_iter().any(|pr| pr.slug() == selected) {
+        selected
+    } else {
+        ""
+    }
+}
+
+/// "All", the selected repository, then the others A–Z by short name, so the selected chip is
+/// never the one left out of a row too narrow for all of them. No chips for fewer than two
 /// repositories, unless one is selected (so the user can always clear it). A short name used
 /// under two owners shows the full `owner/repo` for both.
 pub fn repo_chips<'a>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &str) -> Vec<RepoChip> {
@@ -129,16 +199,17 @@ pub fn repo_chips<'a>(prs: impl IntoIterator<Item = &'a PrRef>, selected: &str) 
         repo: None,
         selected: selected.is_empty(),
     }];
-    chips.extend(
-        repos
-            .into_iter()
-            .zip(labels)
-            .map(|((_, full), label)| RepoChip {
-                selected: selected == full,
-                repo: Some(full),
-                label,
-            }),
-    );
+    let mut rest: Vec<RepoChip> = repos
+        .into_iter()
+        .zip(labels)
+        .map(|((_, full), label)| RepoChip {
+            selected: selected == full,
+            repo: Some(full),
+            label,
+        })
+        .collect();
+    rest.sort_by_key(|c| !c.selected);
+    chips.extend(rest);
     chips
 }
 
@@ -174,6 +245,8 @@ mod tests {
             draft: false,
             updated_at: updated.into(),
             comments: 0,
+            requested_at: None,
+            attention: Default::default(),
         }
     }
 
@@ -279,12 +352,76 @@ mod tests {
         let kept = repo_chips(&refs[..1], "rzorzal/site");
         assert_eq!(kept.len(), 2, "a selected repository keeps its chip");
         assert!(kept[1].selected && !kept[0].selected);
+        let picked = repo_chips(&refs, "rzorzal/site");
+        let labels: Vec<&str> = picked.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["All", "site", "blog"],
+            "the selected chip comes first"
+        );
+        assert!(picked[1].selected);
         let twins = [p("octo/site#1"), p("acme/site#2")];
         let labels: Vec<String> = repo_chips(&twins, "")
             .into_iter()
             .map(|c| c.label)
             .collect();
         assert_eq!(labels, ["All", "acme/site", "octo/site"]);
+    }
+
+    #[test]
+    fn a_repository_without_pull_requests_falls_back_to_every_repository() {
+        let p = |s: &str| s.parse::<PrRef>().unwrap();
+        let refs = [p("rzorzal/site#1"), p("rzorzal/blog#2")];
+        assert_eq!(active_repo(&refs, "rzorzal/blog"), "rzorzal/blog");
+        assert_eq!(active_repo(&refs, "rzorzal/gone"), "");
+        assert_eq!(active_repo(&refs, ""), "");
+        assert_eq!(active_repo(&[], "rzorzal/blog"), "");
+    }
+
+    #[test]
+    fn assigned_puts_requests_first_newest_request_first_and_drafts_last() {
+        let mut a = pr(
+            "rzorzal/clusia",
+            1,
+            "old request, fresh push",
+            "2026-10-09T10:00:00Z",
+        );
+        a.requested_at = Some("2026-10-01T10:00:00Z".into());
+        let mut b = pr("rzorzal/clusia", 2, "new request", "2026-10-02T10:00:00Z");
+        b.requested_at = Some("2026-10-05T10:00:00Z".into());
+        let c = pr(
+            "rzorzal/clusia",
+            3,
+            "unknown request time",
+            "2026-10-03T10:00:00Z",
+        );
+        let mut d = pr("rzorzal/clusia", 4, "draft", "2026-10-08T10:00:00Z");
+        d.draft = true;
+        d.requested_at = Some("2026-10-08T10:00:00Z".into());
+        let mut e = pr("rzorzal/blog", 5, "reviewed", "2026-10-10T10:00:00Z");
+        e.attention = Attention::Reviewed {
+            verdict: MyVerdict::Approved,
+            new_commits: true,
+        };
+        let mut t = pr("acme/widgets", 6, "team", "2026-10-01T10:00:00Z");
+        t.requested_at = Some("2026-10-04T10:00:00Z".into());
+        t.attention = Attention::Team {
+            slug: "core".into(),
+        };
+        let all = [&a, &b, &c, &d, &e, &t];
+        let mut v: Vec<Entry> = all.iter().map(|p| Entry::Pr(p)).collect();
+        sort_entries(&mut v, ListSort::Requested);
+        arrange_assigned(&mut v);
+        let order: Vec<u64> = v.iter().map(|e| e.pr().number).collect();
+        assert_eq!(order, [2, 6, 3, 1, 4, 5]);
+        sort_entries(&mut v, ListSort::Updated);
+        arrange_assigned(&mut v);
+        let order: Vec<u64> = v.iter().map(|e| e.pr().number).collect();
+        assert_eq!(order, [1, 3, 2, 6, 4, 5]);
+        assert_eq!(attention_note(&t).as_deref(), Some("team · core"));
+        assert_eq!(attention_note(&e).as_deref(), Some("you approved"));
+        assert_eq!(attention_note(&a), None);
+        assert!(has_new_commits(&e) && !has_new_commits(&a));
     }
 
     #[test]

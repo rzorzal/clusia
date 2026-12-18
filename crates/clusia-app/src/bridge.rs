@@ -2171,11 +2171,23 @@ async fn fetch(client: &mut Client, snap: &mut Snapshot, what: Refresh) -> Resul
             },
         )
         .await?;
+        let related = request(
+            client,
+            Command::ListPrs {
+                filter: PrFilter::Related,
+            },
+        )
+        .await?;
         if let (Some(Reply::Prs(a)), Some(Reply::Prs(m))) = (assigned, mine) {
             snap.assigned = a;
             snap.mine = m;
             snap.lists_loaded = true;
         }
+        // A daemon without the related list leaves it empty.
+        snap.related = match related {
+            Some(Reply::Prs(r)) => r,
+            _ => Vec::new(),
+        };
     }
     if what.reviews
         && let Some(Reply::Reviews(r)) = request(client, Command::ListReviews).await?

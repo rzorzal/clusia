@@ -33,6 +33,9 @@ pub struct Chip {
 pub struct Snapshot {
     pub assigned: Vec<PrSummary>,
     pub mine: Vec<PrSummary>,
+    /// Shown under Assigned after the requests: team requests that went to a teammate and
+    /// pull requests reviewed lately.
+    pub related: Vec<PrSummary>,
     pub reviews: Vec<ReviewSummary>,
     pub activity: Option<ActivitySummary>,
     pub sync: Option<SyncStatus>,
@@ -51,6 +54,7 @@ impl Default for Snapshot {
         Self {
             assigned: Vec::new(),
             mine: Vec::new(),
+            related: Vec::new(),
             reviews: Vec::new(),
             activity: None,
             sync: None,
@@ -259,7 +263,10 @@ impl TrayModel {
             ListId::Assigned => ("lists.assigned_sort", &mut self.prefs.assigned_sort),
             ListId::Saved => ("lists.saved_sort", &mut self.prefs.saved_sort),
         };
-        *sort = sort.next();
+        *sort = match id {
+            ListId::Assigned => sort.next_assigned(),
+            ListId::Saved => sort.next(),
+        };
         let value = sort.as_str().to_string();
         self.pages.remove(&id);
         self.queue(key, value);
@@ -373,7 +380,7 @@ impl TrayModel {
         let s = &self.snapshot;
         let (v, sort): (Vec<Entry>, ListSort) = match id {
             ListId::Assigned => (
-                s.assigned.iter().map(Entry::Pr).collect(),
+                s.assigned.iter().chain(&s.related).map(Entry::Pr).collect(),
                 self.prefs.assigned_sort,
             ),
             ListId::Saved => (
@@ -385,7 +392,23 @@ impl TrayModel {
                 self.prefs.saved_sort,
             ),
         };
-        lists::narrow(v, &self.prefs.filter, &self.prefs.repository, sort)
+        let mut v = lists::narrow(v, &self.prefs.filter, self.repo(), sort);
+        if id == ListId::Assigned {
+            lists::arrange_assigned(&mut v);
+        }
+        v
+    }
+
+    /// The saved repository, or `""` once none of the listed pull requests is in it.
+    fn repo(&self) -> &str {
+        let s = &self.snapshot;
+        let refs = s.assigned.iter().chain(&s.related).map(|p| &p.pr).chain(
+            s.reviews
+                .iter()
+                .filter(|r| is_saved(r.state))
+                .map(|r| &r.pr),
+        );
+        lists::active_repo(refs, &self.prefs.repository)
     }
 
     fn section(&self, id: ListId, now: i64, web: &str) -> Section {
@@ -402,7 +425,7 @@ impl TrayModel {
                 Entry::Review(r) => review_row(r, web, now),
             })
             .collect();
-        let filtering = !self.prefs.filter.trim().is_empty() || !self.prefs.repository.is_empty();
+        let filtering = !self.prefs.filter.trim().is_empty() || !self.repo().is_empty();
         let (title, sort, empty) = match id {
             ListId::Assigned => (
                 "Assigned to me",
@@ -425,13 +448,13 @@ impl TrayModel {
 
     fn chips(&self) -> Vec<Chip> {
         let s = &self.snapshot;
-        let refs = s.assigned.iter().map(|p| &p.pr).chain(
+        let refs = s.assigned.iter().chain(&s.related).map(|p| &p.pr).chain(
             s.reviews
                 .iter()
                 .filter(|r| is_saved(r.state))
                 .map(|r| &r.pr),
         );
-        lists::repo_chips(refs, &self.prefs.repository)
+        lists::repo_chips(refs, self.repo())
             .into_iter()
             .map(|c| Chip {
                 label: c.label,
@@ -446,6 +469,9 @@ impl TrayModel {
             .map(|t| format_age(now, t))
             .unwrap_or_default();
         let mut meta = format!("{} · {age}", p.pr.repo);
+        if let Some(note) = lists::attention_note(p) {
+            meta = format!("{} · {note} · {age}", p.pr.repo);
+        }
         if p.draft {
             meta.push_str(" · draft");
         }
@@ -454,7 +480,10 @@ impl TrayModel {
             title: p.title.clone(),
             meta,
             fresh: self.unseen().any(|i| i.pr.as_ref() == Some(&p.pr)),
-            badge: None,
+            badge: lists::has_new_commits(p).then_some(Badge {
+                text: "new commits",
+                tone: Tone::Warning,
+            }),
             action: Action::OpenReview {
                 pr: p.pr.clone(),
                 url: p.url.clone(),
@@ -533,7 +562,10 @@ pub fn sync_caption(sync: Option<&SyncStatus>, refreshing: bool, now: i64) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clusia_core::{ActivitySummary, DayCount, ListSort, Lists, PrRef, PrSummary, ReviewState};
+    use clusia_core::{
+        ActivitySummary, Attention, DayCount, ListSort, Lists, MyVerdict, PrRef, PrSummary,
+        ReviewState,
+    };
     use clusia_protocol::message::InboxItem;
     use clusia_protocol::{ReviewSummary, SyncState, SyncStatus};
 
@@ -563,6 +595,8 @@ mod tests {
             draft: false,
             updated_at: rfc(updated),
             comments: 0,
+            requested_at: None,
+            attention: Default::default(),
         }
     }
 
@@ -916,7 +950,7 @@ mod tests {
         assert!(m.handle(&Action::CycleSort(ListId::Assigned)));
         assert_eq!(
             m.take_writes(),
-            vec![("lists.assigned_sort".to_string(), "updated".to_string())]
+            vec![("lists.assigned_sort".to_string(), "requested".to_string())]
         );
     }
 
@@ -926,6 +960,8 @@ mod tests {
         let mut prs = many(3);
         prs[0].pr.repo = "zeta".into();
         m.apply(snap(prs));
+        assert_eq!(m.view(NOW).sections[0].sort_label, "Requested");
+        m.handle(&Action::CycleSort(ListId::Assigned));
         assert_eq!(m.view(NOW).sections[0].sort_label, "Updated");
         m.handle(&Action::CycleSort(ListId::Assigned));
         let v = m.view(NOW);
@@ -946,6 +982,7 @@ mod tests {
         assert_eq!(
             m.take_writes(),
             vec![
+                ("lists.assigned_sort".to_string(), "updated".to_string()),
                 ("lists.assigned_sort".to_string(), "oldest".to_string()),
                 ("lists.assigned_sort".to_string(), "repository".to_string()),
                 ("lists.assigned_sort".to_string(), "number".to_string()),
@@ -1040,6 +1077,56 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_with_no_listed_pull_requests_shows_every_repository() {
+        let mut m = TrayModel::new(false);
+        let mut prs = many(2);
+        prs[1].pr.repo = "blog".into();
+        m.apply(snap(prs));
+        m.handle(&Action::Repository(Some("rzorzal/gone".into())));
+        m.take_writes();
+        let v = m.view(NOW);
+        assert_eq!(v.sections[0].total, 2);
+        assert_eq!(v.sections[1].empty, "No saved reviews");
+        let selected: Vec<_> = v.chips.iter().filter(|c| c.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].label, "All");
+    }
+
+    #[test]
+    fn assigned_lists_team_requests_and_my_reviews_after_the_requests() {
+        let mut m = TrayModel::new(false);
+        let mut prs = many(2);
+        prs[0].draft = true;
+        let mut team = prs[1].clone();
+        team.pr.number = 20;
+        team.attention = Attention::Team {
+            slug: "core".into(),
+        };
+        let mut reviewed = prs[1].clone();
+        reviewed.pr.number = 21;
+        reviewed.attention = Attention::Reviewed {
+            verdict: MyVerdict::Approved,
+            new_commits: true,
+        };
+        m.apply(Snapshot {
+            related: vec![reviewed, team],
+            ..snap(prs)
+        });
+        let v = m.view(NOW);
+        let rows = &v.sections[0].rows;
+        let numbers: Vec<&str> = rows.iter().map(|r| r.number.as_str()).collect();
+        assert_eq!(
+            numbers,
+            ["#2", "#20", "#1", "#21"],
+            "drafts after, reviews last"
+        );
+        assert!(rows[1].meta.contains("team · core"), "{}", rows[1].meta);
+        assert!(rows[3].meta.contains("you approved"), "{}", rows[3].meta);
+        assert_eq!(rows[3].badge.as_ref().map(|b| b.text), Some("new commits"));
+        assert_eq!(v.counters[0].value, 2, "only the requests are waiting");
+    }
+
+    #[test]
     fn single_repository_shows_no_chips() {
         let mut m = TrayModel::new(false);
         m.apply(snap(many(3)));
@@ -1076,6 +1163,7 @@ mod tests {
             mine_sort: ListSort::Updated,
             filter: "change 2".into(),
             repository: String::new(),
+            include_team_requests: true,
         };
         m.apply(first);
         let v = m.view(NOW);

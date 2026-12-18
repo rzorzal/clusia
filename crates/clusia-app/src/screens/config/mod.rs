@@ -1340,6 +1340,22 @@ mod tests {
     }
 
     #[test]
+    fn git_page_switches_team_requests_off() {
+        let mut app = config_app(Section::GitServer);
+        let toggle = testing::find::<SetValue>(&mut app, |s| {
+            s.key == "lists.include_team_requests" && s.value == "false"
+        });
+        testing::activate(&mut app, toggle);
+        assert_eq!(
+            testing::recorded(&mut app),
+            [Ask::SetConfig {
+                key: "lists.include_team_requests".into(),
+                value: "false".into()
+            }]
+        );
+    }
+
+    #[test]
     fn media_page_controls() {
         let mut app = config_app(Section::Media);
         let toggle = testing::find::<SetValue>(&mut app, |s| {

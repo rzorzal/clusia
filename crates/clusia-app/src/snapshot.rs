@@ -23,6 +23,9 @@ pub struct Snapshot {
     pub config: Config,
     pub assigned: Vec<PrSummary>,
     pub mine: Vec<PrSummary>,
+    /// Shown under Assigned after the requests: team requests that went to a teammate and
+    /// pull requests reviewed lately.
+    pub related: Vec<PrSummary>,
     pub reviews: Vec<ReviewSummary>,
     pub activity: Option<ActivitySummary>,
     pub sync: Option<SyncStatus>,

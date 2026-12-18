@@ -61,7 +61,7 @@ pub use media::{MAX_MEDIA_BYTES, MediaKind};
 pub use notify::OpenTarget;
 pub use paths::{LAUNCH_AGENT_FILE, Paths, PathsError};
 pub use people::Profile;
-pub use pr::{PrDetail, PrFilter, PrRef, PrRefError, PrSummary};
+pub use pr::{Attention, MyVerdict, PrDetail, PrFilter, PrRef, PrRefError, PrSummary};
 pub use prdata::{
     CheckRun, ChecksSummary, CommitInfo, FileDiff, IssueComment, PrConversation, ReviewCache,
     ReviewInfo, ReviewThread, ThreadComment, ThreadPost,

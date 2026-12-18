@@ -77,6 +77,8 @@ fn pr(n: u64) -> PrSummary {
         draft: false,
         updated_at: "2026-10-02T10:00:00Z".into(),
         comments: 1,
+        requested_at: None,
+        attention: Default::default(),
     }
 }
 
@@ -265,6 +267,7 @@ async fn snapshots_then_quit_when_the_daemon_hangs_up() {
             "GetInbox",
             "GetSyncStatus",
             "ListPrs",
+            "ListPrs",
             "ListPrs"
         ]
     );
@@ -311,14 +314,14 @@ async fn event_burst_is_one_refresh() {
             },
         );
     }
-    fake.wait_for(2).await;
+    fake.wait_for(3).await;
     // Past the coalesce window: no second refresh follows.
     tokio::time::sleep(Duration::from_millis(800)).await;
     let lists = fake.requests().iter().filter(|r| *r == "ListPrs").count();
     assert_eq!(
         lists,
-        2,
-        "one refresh (Assigned + Mine): {:?}",
+        3,
+        "one refresh (Assigned, Mine, Related): {:?}",
         fake.requests()
     );
 }
@@ -520,14 +523,14 @@ async fn lists_config_echo_always_sends_a_snapshot() {
     let (rx, _writes) = start(fake.socket.clone());
     snapshot(&rx);
     let full = snapshot(&rx);
-    assert_eq!(full.lists.assigned_sort, clusia_core::ListSort::Updated);
+    assert_eq!(full.lists.assigned_sort, clusia_core::ListSort::Requested);
     // The echo of a write that went back to the last snapshot's value: nothing changed,
     // but the UI must hear it so its pending write clears.
     fake.event(
         "config",
         Event::ConfigChanged {
             key: "lists.assigned_sort".into(),
-            value: "updated".into(),
+            value: "requested".into(),
         },
     );
     assert_eq!(snapshot(&rx), full);
@@ -651,6 +654,7 @@ async fn opening_the_app_installs_a_missing_login_agent() {
             "GetActivity",
             "GetInbox",
             "GetSyncStatus",
+            "ListPrs",
             "ListPrs",
             "ListPrs"
         ],

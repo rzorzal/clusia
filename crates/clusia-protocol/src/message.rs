@@ -2347,6 +2347,8 @@ mod tests {
             draft: false,
             updated_at: "2026-10-01T12:00:00Z".into(),
             comments: 3,
+            requested_at: None,
+            attention: Default::default(),
         }
     }
 
