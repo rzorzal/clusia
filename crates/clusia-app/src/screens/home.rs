@@ -102,9 +102,9 @@ pub struct ListView {
     pub title: &'static str,
     /// Rows after filtering, across pages.
     pub total: usize,
-    /// Beside the title: `total`, or while the chip or the filter narrows the list
-    /// `8 of 21 · blog`.
-    pub count: String,
+    /// Under the title: `8 of 21 · blog` while the chip or the filter narrows the list, or
+    /// what Assigned holds besides the requests (`7 requested · 2 to follow up`).
+    pub note: Option<String>,
     /// The chip or the filter narrows the list, so the header offers **Show all**.
     pub narrowed: bool,
     pub sort: ListSort,
@@ -294,17 +294,17 @@ pub fn home_view(snap: &Snapshot, state: &HomeState, now: i64) -> HomeView {
             id,
             title,
             total,
-            count: if filtering {
-                format!("{total} of {all} · {}", scope.join(" · "))
+            note: if filtering {
+                Some(format!("{total} of {all} · {}", scope.join(" · ")))
             } else if id == ListId::Assigned && !snap.related.is_empty() {
                 // The headline counts the requests only; the rest are not waiting on the user.
-                format!(
+                Some(format!(
                     "{} requested · {} to follow up",
                     snap.assigned.len(),
                     snap.related.len()
-                )
+                ))
             } else {
-                total.to_string()
+                None
             },
             narrowed: filtering,
             sort,
@@ -1086,35 +1086,62 @@ fn list_card(p: &mut ChildSpawnerCommands, fonts: &UiFonts, list: &ListView) {
     p.spawn((
         Node {
             padding: UiRect::axes(px(16), px(10)),
-            column_gap: px(8),
-            align_items: AlignItems::Center,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(2),
             border: UiRect::bottom(px(1)),
             ..default()
         },
         BorderColor::default(),
         Stroke(Swatch::Line),
     ))
-    .with_children(|h| {
-        h.spawn(text(fonts, list.title, Type::STRONG));
-        h.spawn(text(fonts, list.count.clone(), Type::META));
-        if list.narrowed {
-            h.spawn((
-                button(fonts, "Show all", Variant::Ghost),
-                ShowAllButton,
-                observe(on_show_all),
-            ))
-            .entry::<Node>()
-            .and_modify(|mut node| node.padding = UiRect::ZERO);
-        }
-        h.spawn(Node {
-            flex_grow: 1.0,
-            ..default()
-        });
-        h.spawn((
-            button(fonts, list.sort.label(), Variant::Ghost),
-            SortButton(list.id),
-            observe(on_sort),
-        ));
+    .with_children(|header| {
+        header
+            .spawn(Node {
+                column_gap: px(8),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|h| {
+                h.spawn(text(fonts, list.title, Type::STRONG));
+                h.spawn(text(fonts, list.total.to_string(), Type::META));
+                h.spawn(Node {
+                    flex_grow: 1.0,
+                    ..default()
+                });
+                h.spawn((
+                    button(fonts, list.sort.label(), Variant::Ghost),
+                    SortButton(list.id),
+                    observe(on_sort),
+                ));
+            });
+        let Some(note) = &list.note else {
+            return;
+        };
+        header
+            .spawn(Node {
+                column_gap: px(8),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|n| {
+                n.spawn((
+                    Node {
+                        flex_shrink: 1.0,
+                        min_width: px(0),
+                        ..default()
+                    },
+                    children![wrapped_text(fonts, note.clone(), Type::META)],
+                ));
+                if list.narrowed {
+                    n.spawn((
+                        button(fonts, "Show all", Variant::Ghost),
+                        ShowAllButton,
+                        observe(on_show_all),
+                    ))
+                    .entry::<Node>()
+                    .and_modify(|mut node| node.padding = UiRect::ZERO);
+                }
+            });
     });
     if list.rows.is_empty() {
         p.spawn(Node {
@@ -1499,23 +1526,23 @@ mod tests {
     fn list_headers_say_how_much_the_chip_and_filter_leave_out() {
         let mut snap = fixture::demo(NOW);
         let v = view(&snap, &HomeState::default());
-        let counts: Vec<(&str, bool)> = v
+        let notes: Vec<(Option<&str>, bool)> = v
             .lists
             .iter()
-            .map(|l| (l.count.as_str(), l.narrowed))
+            .map(|l| (l.note.as_deref(), l.narrowed))
             .collect();
         assert_eq!(
-            counts,
+            notes,
             [
-                ("7 requested · 2 to follow up", false),
-                ("3", false),
-                ("2", false)
+                (Some("7 requested · 2 to follow up"), false),
+                (None, false),
+                (None, false)
             ]
         );
 
         snap.config.lists.repository = "rzorzal/blog".into();
         let v = view(&snap, &HomeState::default());
-        assert_eq!(v.lists[0].count, "1 of 9 · blog");
+        assert_eq!(v.lists[0].note.as_deref(), Some("1 of 9 · blog"));
         assert!(v.lists.iter().all(|l| l.narrowed));
         let chips: Vec<&str> = v.chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
@@ -1538,11 +1565,14 @@ mod tests {
             seeded: true,
             ..HomeState::default()
         };
-        assert_eq!(view(&snap, &state).lists[0].count, "1 of 9 · “auth”");
+        assert_eq!(
+            view(&snap, &state).lists[0].note.as_deref(),
+            Some("1 of 9 · “auth”")
+        );
         snap.config.lists.repository = "rzorzal/clusia".into();
         assert_eq!(
-            view(&snap, &state).lists[0].count,
-            "1 of 9 · clusia · “auth”"
+            view(&snap, &state).lists[0].note.as_deref(),
+            Some("1 of 9 · clusia · “auth”")
         );
     }
 
@@ -1852,6 +1882,24 @@ mod tests {
                     "{height} large={large}: the list is taller than its box and scrolls"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn narrowed_list_headers_fit_their_cards() {
+        let mut snap = fixture::demo(NOW);
+        snap.config.lists.repository = "rzorzal/clusia".into();
+        snap.config.lists.filter = "auth".into();
+        let mut app = testing::layout_app(snap, UVec2::new(1280, 800));
+        testing::settle(&mut app);
+        assert_eq!(testing::count::<ShowAllButton>(&mut app), 3);
+        let mut q = app.world_mut().query_filtered::<Entity, With<ListPart>>();
+        let cards: Vec<Entity> = q.iter(app.world()).collect();
+        for card in cards {
+            assert_eq!(
+                testing::texts_past_right(&mut app, card),
+                Vec::<String>::new()
+            );
         }
     }
 
