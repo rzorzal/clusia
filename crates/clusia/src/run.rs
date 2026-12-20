@@ -5,10 +5,11 @@ use std::path::Path;
 
 use clusia_core::cockpit::RunSide;
 use clusia_core::tests::TestScope;
-use clusia_core::{Paths, PrFilter, PrRef, PrSummary};
+use clusia_core::{ListSort, Paths, PrFilter, PrRef, PrSummary};
 use clusia_protocol::{
     Client, ClientError, Command as Request, LaunchError, Reply, SyncState, SyncStatus, launcher,
 };
+use clusia_view::lists::{Entry, arrange_assigned, attention_note, has_new_commits, sort_entries};
 use serde_json::json;
 
 use crate::cli::{
@@ -375,7 +376,28 @@ fn not_logged_in(error: Option<String>) -> String {
 
 fn pr_line(p: &PrSummary) -> String {
     let draft = if p.draft { " [draft]" } else { "" };
-    format!("  {}  {}  @{}{}", p.pr, p.title, p.author, draft)
+    let mut line = format!("  {}  {}  @{}{}", p.pr, p.title, p.author, draft);
+    if let Some(note) = attention_note(p) {
+        line.push_str(&format!(" · {note}"));
+    }
+    if has_new_commits(p) {
+        line.push_str(" · new commits");
+    }
+    line
+}
+
+/// In the app's order: newest request first, drafts last, my reviews after the requests.
+fn arranged(items: &[PrSummary]) -> Vec<PrSummary> {
+    let mut entries: Vec<Entry> = items.iter().map(Entry::Pr).collect();
+    sort_entries(&mut entries, ListSort::Requested);
+    arrange_assigned(&mut entries);
+    entries
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Pr(p) => Some(p.clone()),
+            Entry::Review(_) => None,
+        })
+        .collect()
 }
 
 async fn list(client: &mut Client, filter: PrFilter) -> Result<Vec<PrSummary>, CliError> {
@@ -383,6 +405,30 @@ async fn list(client: &mut Client, filter: PrFilter) -> Result<Vec<PrSummary>, C
         Reply::Prs(list) => Ok(list),
         other => Err(unexpected(other)),
     }
+}
+
+/// The follow-ups under Assigned; a daemon that refuses the related list has none.
+async fn related(client: &mut Client) -> Result<Vec<PrSummary>, CliError> {
+    match client
+        .request(Request::ListPrs {
+            filter: PrFilter::Related,
+        })
+        .await
+    {
+        Ok(Reply::Prs(list)) => Ok(list),
+        Ok(other) => Err(unexpected(other)),
+        Err(ClientError::Server(_)) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// One titled section of `clusia prs`, with `(none)` when empty.
+fn section(human: &mut Vec<String>, title: &str, items: &[PrSummary]) {
+    human.push(format!("{title} ({})", items.len()));
+    if items.is_empty() {
+        human.push("  (none)".to_string());
+    }
+    human.extend(items.iter().map(pr_line));
 }
 
 async fn prs(
@@ -399,25 +445,30 @@ async fn prs(
     };
     let mut human = Vec::new();
     let mut json = serde_json::Map::new();
-    for (wanted, filter, title, key) in [
-        (
-            want_assigned,
-            PrFilter::Assigned,
-            "Assigned to me",
-            "assigned",
-        ),
-        (want_mine, PrFilter::Mine, "Mine", "mine"),
-    ] {
-        if !wanted {
-            continue;
+    if want_assigned {
+        let items = arranged(&list(&mut client, PrFilter::Assigned).await?);
+        section(&mut human, "Assigned to me", &items);
+        json.insert(
+            "assigned".into(),
+            serde_json::to_value(&items).unwrap_or_default(),
+        );
+        let follow = arranged(&related(&mut client).await?);
+        // Nothing to follow up is not worth a section of its own.
+        if !follow.is_empty() {
+            section(&mut human, "Reviewed by you / handed to your team", &follow);
         }
-        let items = list(&mut client, filter).await?;
-        human.push(format!("{title} ({})", items.len()));
-        if items.is_empty() {
-            human.push("  (none)".to_string());
-        }
-        human.extend(items.iter().map(pr_line));
-        json.insert(key.into(), serde_json::to_value(&items).unwrap_or_default());
+        json.insert(
+            "related".into(),
+            serde_json::to_value(&follow).unwrap_or_default(),
+        );
+    }
+    if want_mine {
+        let items = list(&mut client, PrFilter::Mine).await?;
+        section(&mut human, "Mine", &items);
+        json.insert(
+            "mine".into(),
+            serde_json::to_value(&items).unwrap_or_default(),
+        );
     }
     let status = match client.request(Request::GetSyncStatus).await? {
         Reply::Sync(s) => s,
