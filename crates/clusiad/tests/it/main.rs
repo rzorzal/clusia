@@ -1,0 +1,51 @@
+//! The daemon's integration tests, in one binary so the daemon is linked once. Each module
+//! was a file of its own under `tests/`; `cargo test -p clusiad --test it <module>::` runs one.
+
+mod common;
+
+mod activity;
+mod agent;
+mod agent_review;
+mod auth;
+mod bridge;
+mod cache;
+mod calls;
+mod check_runs;
+mod checks;
+mod codex;
+mod config;
+mod custom;
+mod custom_probe;
+mod diagrams;
+mod drafts;
+mod editor;
+mod first_run;
+mod giphy;
+mod github;
+mod hidden;
+mod lifecycle;
+mod local_review;
+mod login;
+mod media;
+mod news;
+mod no_real_agent;
+mod notifications;
+mod pause;
+mod permissions;
+mod profile;
+mod proposals;
+mod publish;
+mod revalidate;
+mod review_cache;
+mod reviews;
+mod saved_reviews;
+mod shutdown;
+mod stale_files;
+mod story;
+mod tabs;
+mod tests_wire;
+mod threads;
+mod token_cache;
+mod tray;
+mod window;
+mod worktrees;
