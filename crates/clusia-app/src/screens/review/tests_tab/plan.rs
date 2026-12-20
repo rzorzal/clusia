@@ -740,7 +740,7 @@ fn draw_body(
         draw_section(
             body,
             fonts,
-            view,
+            view.system_checked,
             section,
             Some(pr),
             focused == Some(STEP_SYSTEM),
@@ -785,7 +785,7 @@ fn draw_system_body(
         draw_commands(body, fonts, view);
     }
     if let Some(section) = &view.system {
-        draw_section(body, fonts, view, section, None, false);
+        draw_section(body, fonts, view.system_checked, section, None, false);
     }
 }
 

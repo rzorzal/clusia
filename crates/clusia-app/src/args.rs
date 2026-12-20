@@ -139,6 +139,10 @@ pub enum Scene {
     CockpitApprove,
     /// The QA cockpit with the Prepare main modal open.
     CockpitMain,
+    /// The QA cockpit with a load test compared with main, both systems up.
+    CockpitLoad,
+    /// The QA cockpit with a load test to run on main while main's system is not started.
+    CockpitLoadMain,
     /// The Tests tab's System sub-tab before the system started: the recipe and the endpoints.
     SystemIdle,
     /// The Tests tab's System sub-tab with the system running, a Send's result and the logs.
@@ -208,6 +212,8 @@ impl Scene {
                 | Scene::CockpitBench
                 | Scene::CockpitApprove
                 | Scene::CockpitMain
+                | Scene::CockpitLoad
+                | Scene::CockpitLoadMain
                 | Scene::SystemIdle
                 | Scene::SystemRunning
                 | Scene::SystemUnhealthy
@@ -509,6 +515,8 @@ mod tests {
             ("cockpit-bench", Scene::CockpitBench, true),
             ("cockpit-approve", Scene::CockpitApprove, true),
             ("cockpit-main", Scene::CockpitMain, true),
+            ("cockpit-load", Scene::CockpitLoad, true),
+            ("cockpit-load-main", Scene::CockpitLoadMain, true),
             ("system-idle", Scene::SystemIdle, true),
             ("system-running", Scene::SystemRunning, true),
             ("system-unhealthy", Scene::SystemUnhealthy, true),

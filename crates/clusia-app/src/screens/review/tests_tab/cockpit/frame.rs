@@ -318,7 +318,18 @@ pub fn draw_body(p: &mut Spawner, _fonts: &UiFonts, pr: &PrRef) {
                 },
             )
             .with_children(|right| {
-                right.spawn((region(false), CockpitCompare(pr.clone())));
+                // A load comparison has seven rows: on a short window it scrolls instead of
+                // pushing the copilot's input out of the card.
+                right.spawn((
+                    Node {
+                        flex_shrink: 1.0,
+                        overflow: Overflow::scroll_y(),
+                        ..region(false)
+                    },
+                    ScrollArea,
+                    ScrollPosition::default(),
+                    CockpitCompare(pr.clone()),
+                ));
                 right.spawn((region(true), CockpitCopilot(pr.clone())));
             });
         });
@@ -549,7 +560,7 @@ fn draw_header(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &HeaderDrawn)
         left.spawn(text(fonts, "QA cockpit", Type::STRONG.size(15.0)));
         left.spawn(text(
             fonts,
-            "scenarios and benchmarks for this change — this PR vs main",
+            "scenarios, benchmarks and load for this change — this PR vs main",
             Type::META.ink(Swatch::Faint),
         ));
     });
@@ -920,7 +931,11 @@ mod tests {
             app.world().resource::<TestsModels>().0[&pr].last_sub,
             SubTab::Auto
         );
-        assert_eq!(testing::recorded(&mut app), [Ask::GetCockpit(pr.clone())]);
+        // The cockpit reads the PR's system too: its load tests run against it.
+        assert_eq!(
+            testing::recorded(&mut app),
+            [Ask::GetCockpit(pr.clone()), Ask::GetSystem(pr.clone())]
+        );
         assert_eq!(testing::count::<CockpitBody>(&mut app), 1);
         let back = testing::find::<CockpitBack>(&mut app, |b| b.0 == pr);
         testing::activate(&mut app, back);
@@ -1124,7 +1139,10 @@ mod tests {
         let (mut app, pr) = entry_app();
         click_open(&mut app, &pr);
         let sent = testing::recorded(&mut app);
-        assert_eq!(sent, [Ask::GetCockpit(pr.clone())]);
+        assert_eq!(
+            sent,
+            [Ask::GetCockpit(pr.clone()), Ask::GetSystem(pr.clone())]
+        );
         tell_cockpit(&mut app, &pr, DemoCockpit::Empty);
         tell_cockpit(&mut app, &pr, DemoCockpit::BenchRunning);
         testing::tell(

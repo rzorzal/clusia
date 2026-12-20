@@ -10,7 +10,9 @@ use bevy::ui_widgets::{Activate, Button as WidgetButton, ScrollArea, observe};
 use clusia_core::PrRef;
 use clusia_core::cockpit::{CockpitScope, ItemKind, ItemRef, MainPhase, ScenarioAsk};
 
+use super::center::text_link;
 use super::frame::CockpitList;
+use super::load::{WriteLoads, on_write};
 use super::views::{ListView, Row, Tone, list_view};
 use super::{CockpitModal, CockpitModel, CockpitModels};
 use crate::agent_name;
@@ -186,15 +188,21 @@ fn draw(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &ListView) {
         for row in benches {
             draw_row(body, fonts, pr, row);
         }
+        let loads: Vec<&Row> = view
+            .rows
+            .iter()
+            .filter(|r| r.item.kind == ItemKind::Load)
+            .collect();
         group_head(
             body,
             fonts,
-            "LOAD · COMES LATER",
-            Type {
-                ink: Swatch::Faint,
-                ..GROUP
-            },
+            &format!("LOAD · ON DEMAND · {}", loads.len()),
+            GROUP,
         );
+        for row in &loads {
+            draw_row(body, fonts, pr, row);
+        }
+        draw_load_writes(body, fonts, pr, view, loads.is_empty());
         // The group head's own bottom padding is 6 px: 4 more make the 10 px the button sits at.
         body.spawn(Node {
             width: percent(100),
@@ -259,6 +267,94 @@ fn draw(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &ListView) {
                     .and_modify(wide);
                 foot.spawn(wrapped_text(fonts, reason.clone(), Type::META));
             }
+        }
+    });
+}
+
+/// What the Load group offers to write: a spinner while the agent writes, else a row with
+/// **Write** for each changed endpoint without a load test, and the button that writes them all.
+fn draw_load_writes(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, view: &ListView, empty: bool) {
+    if let Some(writing) = &view.loads_writing {
+        p.spawn(Node {
+            width: percent(100),
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            padding: UiRect::axes(px(14), px(6)),
+            ..default()
+        })
+        .with_children(|line| {
+            line.spawn(spinner());
+            line.spawn(text(fonts, writing.clone(), Type::MUTED));
+        });
+        return;
+    }
+    if view.endpoints.is_empty() {
+        if empty {
+            empty_line(
+                p,
+                fonts,
+                "Start the system and read its changed endpoints to write load tests.".into(),
+            );
+        }
+        return;
+    }
+    for (id, shown) in &view.endpoints {
+        p.spawn(Node {
+            width: percent(100),
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            padding: UiRect::axes(px(14), px(6)),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn(Node {
+                flex_shrink: 1.0,
+                min_width: px(0),
+                ..default()
+            })
+            .with_child(wrapped_text(
+                fonts,
+                shown.clone(),
+                Type::MONO.ink(Swatch::Faint),
+            ));
+            if view.write_off {
+                row.spawn(text(fonts, "Write", Type::META.ink(Swatch::Faint)));
+            } else {
+                row.spawn((
+                    text_link(fonts, "Write"),
+                    WriteLoads {
+                        pr: pr.clone(),
+                        endpoint: Some(id.clone()),
+                    },
+                    observe(on_write),
+                ));
+            }
+        });
+    }
+    p.spawn(Node {
+        width: percent(100),
+        flex_direction: FlexDirection::Column,
+        padding: UiRect::new(px(14), px(14), px(4), px(4)),
+        ..default()
+    })
+    .with_children(|slot| {
+        let label = format!("+ Write load tests with {}", view.agent);
+        if view.write_off {
+            slot.spawn(disabled_button(fonts, &label))
+                .entry::<Node>()
+                .and_modify(wide);
+        } else {
+            slot.spawn((
+                wrapping_button(fonts, &label, Variant::Secondary),
+                WriteLoads {
+                    pr: pr.clone(),
+                    endpoint: None,
+                },
+                observe(on_write),
+            ))
+            .entry::<Node>()
+            .and_modify(wide);
         }
     });
 }
@@ -781,7 +877,7 @@ mod tests {
         for line in [
             "SCENARIOS · 0",
             "BENCHMARKS · ON DEMAND · 0",
-            "LOAD · COMES LATER",
+            "LOAD · ON DEMAND · 0",
             "No scenarios yet. Ask Claude Code to write them from the diff.",
             "Ask the copilot for one on a changed function.",
             "Run on main too",

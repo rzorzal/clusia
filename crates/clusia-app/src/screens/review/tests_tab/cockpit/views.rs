@@ -12,11 +12,13 @@ use clusia_core::cockpit::{
     scenario_status,
 };
 use clusia_core::functions::{FunctionChange, ParamKind};
+use clusia_core::load::{LoadView, load_status};
 use clusia_core::printable::{printable, printable_lines};
 use clusia_core::tests::RunnerKind;
 
 use super::CockpitModel;
 use super::center::{self, ActionView, BenchForm, ErrorRow, ScenarioForm, ScriptPane};
+use super::load::{self, LoadForm};
 use crate::screens::review::tests_tab::runner_label;
 
 /// Titles, `qualified` names and input values: at most this many characters.
@@ -103,6 +105,11 @@ pub struct ListView {
     pub rows: Vec<Row>,
     pub scenarios_writing: Option<String>,
     pub bench_writing: BTreeMap<String, String>,
+    pub loads_writing: Option<String>,
+    /// The changed endpoints without a load test: (id, printable id).
+    pub endpoints: Vec<(String, String)>,
+    /// The write links are off while something runs.
+    pub write_off: bool,
     pub on_main: bool,
     pub on_main_note: Option<String>,
     pub run_all: RunAll,
@@ -123,6 +130,7 @@ pub struct CenterView {
     pub failed: Option<String>,
     pub form: Option<ScenarioForm>,
     pub bench: Option<BenchForm>,
+    pub load: Option<LoadForm>,
     pub action: Option<ActionView>,
     pub errors: Vec<ErrorRow>,
     pub script: Option<ScriptPane>,
@@ -224,6 +232,9 @@ pub fn list_view(model: &CockpitModel, agent: &str, _now: i64) -> ListView {
         rows: Vec::new(),
         scenarios_writing: None,
         bench_writing: BTreeMap::new(),
+        loads_writing: None,
+        endpoints: Vec::new(),
+        write_off: false,
         on_main,
         on_main_note: None,
         run_all: RunAll {
@@ -248,6 +259,8 @@ pub fn list_view(model: &CockpitModel, agent: &str, _now: i64) -> ListView {
         } else if let Some(slug) = what.strip_prefix("bench:") {
             view.bench_writing
                 .insert(slug.to_string(), format!("{agent} is writing a benchmark…"));
+        } else if what == "loads" {
+            view.loads_writing = Some(format!("{agent} is writing load tests…"));
         }
     }
     if let MainPhase::Unavailable { reason } = &cockpit.main.phase {
@@ -280,7 +293,30 @@ pub fn list_view(model: &CockpitModel, agent: &str, _now: i64) -> ListView {
             item,
         });
     }
-    if model.loaded && cockpit.scenarios.is_empty() && cockpit.benches.is_empty() {
+    for l in &cockpit.loads {
+        let item = item_of(ItemKind::Load, &l.slug);
+        let status = load_status(l, running_is(model, &item));
+        view.rows.push(Row {
+            title: load::load_title(l),
+            mono: true,
+            tone: tone_of(&status),
+            status: shown(&status, PURPOSE_SHOWN),
+            selected: model.selected.as_ref() == Some(&item),
+            item,
+        });
+    }
+    view.endpoints = model
+        .endpoints
+        .iter()
+        .filter(|id| !cockpit.loads.iter().any(|l| &l.endpoint == *id))
+        .map(|id| (id.clone(), shown(id, TITLE_SHOWN)))
+        .collect();
+    view.write_off = model.busy() || model.tests_busy;
+    if model.loaded
+        && cockpit.scenarios.is_empty()
+        && cockpit.benches.is_empty()
+        && cockpit.loads.is_empty()
+    {
         let foot = match cockpit.runner {
             Some(runner) => format!(
                 "Nothing runs until you click Run · {} · no network",
@@ -354,6 +390,7 @@ fn scenario_center(s: &ScenarioView, agent: &str) -> CenterView {
         failed: None,
         form: None,
         bench: None,
+        load: None,
         action: None,
         errors: Vec::new(),
         script: None,
@@ -385,6 +422,31 @@ fn bench_center(b: &BenchView, agent: &str) -> CenterView {
         failed: None,
         form: None,
         bench: None,
+        load: None,
+        action: None,
+        errors: Vec::new(),
+        script: None,
+    }
+}
+
+fn load_center(l: &LoadView, agent: &str) -> CenterView {
+    let title = shown(&l.title, PURPOSE_SHOWN);
+    let title = title.trim_end_matches('.');
+    CenterView {
+        loading: false,
+        item: Some(item_of(ItemKind::Load, &l.slug)),
+        title: load::load_title(l),
+        path: load::load_path(l),
+        purpose: format!("{title}. Written by {agent} from the changed endpoints; edit anything.")
+            .trim_start_matches(". ")
+            .to_string(),
+        steps: String::new(),
+        edited: l.edited,
+        support_note: support_note(&l.support),
+        failed: None,
+        form: None,
+        bench: None,
+        load: None,
         action: None,
         errors: Vec::new(),
         script: None,
@@ -402,6 +464,10 @@ pub fn center_view(model: &CockpitModel, agent: &str, _now: i64) -> CenterView {
         let mut view = bench_center(b, &agent);
         view.bench = Some(center::bench_form(model, b, &agent));
         view
+    } else if let Some(l) = model.selected_load() {
+        let mut view = load_center(l, &agent);
+        view.load = Some(load::load_form(model, l, &agent));
+        view
     } else {
         CenterView {
             loading: false,
@@ -415,6 +481,7 @@ pub fn center_view(model: &CockpitModel, agent: &str, _now: i64) -> CenterView {
             failed: None,
             form: None,
             bench: None,
+            load: None,
             action: None,
             errors: Vec::new(),
             script: None,
@@ -436,6 +503,8 @@ fn results_of(model: &CockpitModel) -> (Option<&ComparisonView>, Option<&SideVie
         (s.comparison.as_ref(), s.last.as_ref())
     } else if let Some(b) = model.selected_bench() {
         (b.comparison.as_ref(), b.last.as_ref())
+    } else if let Some(l) = model.selected_load() {
+        (l.comparison.as_ref(), l.last.as_ref())
     } else {
         (None, None)
     }
@@ -583,7 +652,7 @@ pub fn copilot_view(model: &CockpitModel, agent: &str, _now: i64) -> CopilotThre
         };
     };
     let copilot = &view.copilot;
-    let empty = view.scenarios.is_empty() && view.benches.is_empty();
+    let empty = view.scenarios.is_empty() && view.benches.is_empty() && view.loads.is_empty();
     let finished = |c: &Option<ComparisonView>| {
         c.as_ref()
             .is_some_and(|c| c.outcome == CompareOutcome::Done)
@@ -593,7 +662,10 @@ pub fn copilot_view(model: &CockpitModel, agent: &str, _now: i64) -> CopilotThre
         .is_some_and(|s| finished(&s.comparison))
         || model
             .selected_bench()
-            .is_some_and(|b| finished(&b.comparison));
+            .is_some_and(|b| finished(&b.comparison))
+        || model
+            .selected_load()
+            .is_some_and(|l| finished(&l.comparison));
     let about_it = model.selected.as_ref().is_some_and(|item| {
         copilot
             .messages

@@ -27,6 +27,7 @@ use clusia_core::draft::Origin;
 use clusia_core::functions::{
     CaseInput, CaseResult, CaseScope, CasesAsk, DriverCode, FunctionsView,
 };
+use clusia_core::load::{LoadAsk, LoadInput};
 use clusia_core::revalidation::{self, Revalidation};
 use clusia_core::story::StoryVersion;
 use clusia_core::system::{LogTail, SendResult, SystemView};
@@ -467,6 +468,37 @@ pub enum Ask {
         function: String,
         ask: BenchAsk,
     },
+    /// Saves the reviewer's overlay of a load test: `CockpitTell::Loaded`.
+    SaveLoad {
+        pr: PrRef,
+        load: String,
+        input: LoadInput,
+    },
+    /// Drops the reviewer's edits of a load test: `CockpitTell::Loaded`.
+    ResetLoad {
+        pr: PrRef,
+        load: String,
+    },
+    /// Removes a load test with its results: `CockpitTell::Loaded`.
+    RemoveLoad {
+        pr: PrRef,
+        load: String,
+    },
+    /// Has the agent write load tests; the view follows on topic `tests`: `CockpitTell::Acked`.
+    WriteLoads {
+        pr: PrRef,
+        ask: LoadAsk,
+    },
+    /// Main's system of a review: `CockpitTell::MainLoaded`.
+    GetMainSystem(PrRef),
+    /// Starts main's system approved for `recipe_hash` (main's plan); it stops when the window
+    /// quits: `CockpitTell::MainLoaded`.
+    StartMainSystem {
+        pr: PrRef,
+        recipe_hash: String,
+    },
+    /// `CockpitTell::MainLoaded`.
+    StopMainSystem(PrRef),
     /// Creates main's worktree at the review's base: `CockpitTell::Acked`.
     OpenMain(PrRef),
     /// Approves main's setup plan `main_hash` and runs it: `CockpitTell::Acked`.
@@ -706,12 +738,19 @@ pub enum CockpitAskKind {
     PrepareMain,
     Run,
     Copilot,
+    /// A read of main's system.
+    MainSystem,
+    StartMain,
+    StopMain,
 }
 
 impl CockpitAskKind {
     /// Whether the ask only reads: a refusal of one says nothing in a toast.
     pub fn reads(self) -> bool {
-        matches!(self, CockpitAskKind::Load | CockpitAskKind::Script)
+        matches!(
+            self,
+            CockpitAskKind::Load | CockpitAskKind::Script | CockpitAskKind::MainSystem
+        )
     }
 }
 
@@ -753,6 +792,14 @@ pub enum CockpitTell {
         kind: CockpitAskKind,
         message: String,
     },
+    /// A reply that carries main's system: a read, a start or a stop.
+    MainLoaded {
+        pr: PrRef,
+        kind: CockpitAskKind,
+        view: Box<SystemView>,
+    },
+    /// The event: main's system changed on the daemon's side.
+    MainChanged { pr: PrRef, view: Box<SystemView> },
 }
 
 impl CockpitTell {
@@ -765,14 +812,19 @@ impl CockpitTell {
             | CockpitTell::Script { pr, .. }
             | CockpitTell::Started { pr, .. }
             | CockpitTell::Acked { pr, .. }
-            | CockpitTell::Refused { pr, .. } => pr,
+            | CockpitTell::Refused { pr, .. }
+            | CockpitTell::MainLoaded { pr, .. }
+            | CockpitTell::MainChanged { pr, .. } => pr,
         }
     }
 
-    /// The tell for a cockpit event; `None` for every other event.
+    /// The tell for a cockpit event, main's system's included; `None` for every other event.
     pub fn from_event(event: &Event) -> Option<CockpitTell> {
         Some(match event.clone() {
             Event::CockpitChanged { pr, view } => CockpitTell::Changed { pr, view },
+            Event::SystemChanged { pr, view } if view.side == RunSide::Main => {
+                CockpitTell::MainChanged { pr, view }
+            }
             Event::CockpitSamples {
                 pr,
                 run,
@@ -1905,9 +1957,19 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
         }
         Ask::RemoveScenario { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Remove),
         Ask::ApproveScenario { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Approve),
-        Ask::WriteScenarios { pr, .. } | Ask::WriteBench { pr, .. } => {
+        Ask::WriteScenarios { pr, .. }
+        | Ask::WriteBench { pr, .. }
+        | Ask::WriteLoads { pr, .. } => {
             cockpit_not_sent(teller, pr, CockpitAskKind::Write);
         }
+        Ask::SaveLoad { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Save),
+        Ask::ResetLoad { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Reset),
+        Ask::RemoveLoad { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Remove),
+        Ask::GetMainSystem(pr) => cockpit_not_sent(teller, pr, CockpitAskKind::MainSystem),
+        Ask::StartMainSystem { pr, .. } => {
+            cockpit_not_sent(teller, pr, CockpitAskKind::StartMain);
+        }
+        Ask::StopMainSystem(pr) => cockpit_not_sent(teller, pr, CockpitAskKind::StopMain),
         Ask::OpenMain(pr) => cockpit_not_sent(teller, pr, CockpitAskKind::OpenMain),
         Ask::PrepareMain { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::PrepareMain),
         Ask::RunCockpit { pr, .. } => cockpit_not_sent(teller, pr, CockpitAskKind::Run),
@@ -2407,6 +2469,13 @@ async fn answer(
         | Ask::SaveBench { .. }
         | Ask::ResetBench { .. }
         | Ask::WriteBench { .. }
+        | Ask::SaveLoad { .. }
+        | Ask::ResetLoad { .. }
+        | Ask::RemoveLoad { .. }
+        | Ask::WriteLoads { .. }
+        | Ask::GetMainSystem(_)
+        | Ask::StartMainSystem { .. }
+        | Ask::StopMainSystem(_)
         | Ask::OpenMain(_)
         | Ask::PrepareMain { .. }
         | Ask::RunCockpit { .. }
@@ -3565,6 +3634,65 @@ fn cockpit_command(ask: Ask) -> Option<(Command, PrRef, CockpitAskKind)> {
             pr,
             CockpitAskKind::Write,
         ),
+        Ask::SaveLoad { pr, load, input } => (
+            Command::SaveLoad {
+                pr: pr.clone(),
+                load,
+                input,
+            },
+            pr,
+            CockpitAskKind::Save,
+        ),
+        Ask::ResetLoad { pr, load } => (
+            Command::ResetLoad {
+                pr: pr.clone(),
+                load,
+            },
+            pr,
+            CockpitAskKind::Reset,
+        ),
+        Ask::RemoveLoad { pr, load } => (
+            Command::RemoveLoad {
+                pr: pr.clone(),
+                load,
+            },
+            pr,
+            CockpitAskKind::Remove,
+        ),
+        Ask::WriteLoads { pr, ask } => (
+            Command::WriteLoads {
+                pr: pr.clone(),
+                ask,
+            },
+            pr,
+            CockpitAskKind::Write,
+        ),
+        Ask::GetMainSystem(pr) => (
+            Command::GetSystem {
+                pr: pr.clone(),
+                side: RunSide::Main,
+            },
+            pr,
+            CockpitAskKind::MainSystem,
+        ),
+        Ask::StartMainSystem { pr, recipe_hash } => (
+            Command::StartSystem {
+                pr: pr.clone(),
+                side: RunSide::Main,
+                recipe_hash,
+                keep: false,
+            },
+            pr,
+            CockpitAskKind::StartMain,
+        ),
+        Ask::StopMainSystem(pr) => (
+            Command::StopSystem {
+                pr: pr.clone(),
+                side: RunSide::Main,
+            },
+            pr,
+            CockpitAskKind::StopMain,
+        ),
         Ask::OpenMain(pr) => (
             Command::OpenMain { pr: pr.clone() },
             pr,
@@ -3633,6 +3761,10 @@ fn cockpit_tell(pr: &PrRef, kind: CockpitAskKind, reply: Reply) -> CockpitTell {
         (CockpitAskKind::Run, Reply::CockpitStarted { run, skipped }) => {
             CockpitTell::Started { pr, run, skipped }
         }
+        (
+            CockpitAskKind::MainSystem | CockpitAskKind::StartMain | CockpitAskKind::StopMain,
+            Reply::System(view),
+        ) if view.side == RunSide::Main => CockpitTell::MainLoaded { pr, kind, view },
         (
             CockpitAskKind::Write
             | CockpitAskKind::OpenMain
@@ -4593,6 +4725,7 @@ pub(crate) fn demo_answers(
     mut rule_granted: Local<bool>,
     mut cockpit_written: Local<HashSet<PrRef>>,
     mut systems: Local<HashMap<PrRef, SystemView>>,
+    mut main_systems: Local<HashMap<PrRef, SystemView>>,
 ) {
     if asks.recorded.is_empty() {
         return;
@@ -5068,7 +5201,10 @@ pub(crate) fn demo_answers(
             | Ask::RemoveScenario { pr, .. }
             | Ask::ApproveScenario { pr, .. }
             | Ask::SaveBench { pr, .. }
-            | Ask::ResetBench { pr, .. } => {
+            | Ask::ResetBench { pr, .. }
+            | Ask::SaveLoad { pr, .. }
+            | Ask::ResetLoad { pr, .. }
+            | Ask::RemoveLoad { pr, .. } => {
                 let view = demo_cockpit_now(now, cockpit_written.contains(&pr));
                 tells.push(Tell::Cockpit(CockpitTell::Loaded {
                     pr,
@@ -5090,8 +5226,12 @@ pub(crate) fn demo_answers(
                     },
                 ));
             }
-            Ask::WriteBench { pr, .. } => {
+            Ask::WriteBench { pr, .. } | Ask::WriteLoads { pr, .. } => {
                 demo_cockpit_acked(&mut tells, &cockpit_written, now, pr, CockpitAskKind::Write);
+            }
+            ask
+            @ (Ask::GetMainSystem(_) | Ask::StartMainSystem { .. } | Ask::StopMainSystem(_)) => {
+                demo_main_system_answer(&mut main_systems, &mut tells, now, ask);
             }
             Ask::OpenMain(pr) => {
                 demo_cockpit_acked(
@@ -5311,6 +5451,47 @@ fn demo_system_answer(
         }
         _ => {}
     }
+}
+
+/// An ask about main's system in demo mode, answered from the demo main system each review holds
+/// (not started at first): a start runs it, a stop stops it.
+fn demo_main_system_answer(
+    systems: &mut HashMap<PrRef, SystemView>,
+    tells: &mut Vec<Tell>,
+    now: i64,
+    ask: Ask,
+) {
+    use clusia_core::system::{StopWhy, SystemState};
+    use fixture::DemoSystem;
+    let main = |state: DemoSystem| {
+        let mut view = fixture::demo_system(now, state);
+        view.side = RunSide::Main;
+        view
+    };
+    let (pr, kind) = match &ask {
+        Ask::GetMainSystem(pr) => (pr.clone(), CockpitAskKind::MainSystem),
+        Ask::StartMainSystem { pr, .. } => (pr.clone(), CockpitAskKind::StartMain),
+        Ask::StopMainSystem(pr) => (pr.clone(), CockpitAskKind::StopMain),
+        _ => return,
+    };
+    let held = systems
+        .entry(pr.clone())
+        .or_insert_with(|| main(DemoSystem::Idle));
+    match kind {
+        CockpitAskKind::StartMain => *held = main(DemoSystem::Running),
+        CockpitAskKind::StopMain => {
+            *held = main(DemoSystem::Idle);
+            held.state = SystemState::Stopped {
+                why: StopWhy::Reviewer,
+            };
+        }
+        _ => {}
+    }
+    tells.push(Tell::Cockpit(CockpitTell::MainLoaded {
+        pr,
+        kind,
+        view: Box::new(held.clone()),
+    }));
 }
 
 /// A tests write ask in demo mode: the toast, and a refusal so the button is free again.

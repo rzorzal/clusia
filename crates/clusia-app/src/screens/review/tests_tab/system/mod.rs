@@ -609,9 +609,12 @@ pub fn load_system(
             else {
                 continue;
             };
-            let shown = tab.ui.section == ReviewSection::Tests && system_shown(t);
+            let on_tests = tab.ui.section == ReviewSection::Tests;
+            let shown = on_tests && system_shown(t);
+            // The cockpit's load tests read whether the system runs and what it serves.
+            let wanted = shown || (on_tests && body::cockpit_open(Some(t)));
             let loaded = models.0.get(pr).is_some_and(|m| m.loaded);
-            if !shown && !loaded {
+            if !wanted && !loaded {
                 continue;
             }
             let head = ready.view.review.head_sha.as_str();

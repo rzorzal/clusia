@@ -4436,6 +4436,7 @@ use clusia_core::cockpit::{
     bench_hash, bench_input_hash, bench_status, scenario_hash, scenario_input_hash,
     scenario_status, scenarios_hash, script_sha, verdict_line,
 };
+use clusia_core::load::LoadView;
 
 /// What the cockpit's demo shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4450,6 +4451,8 @@ pub enum DemoCockpit {
     Approve,
     /// `Scenario`, with main waiting for its setup to be approved.
     Main,
+    /// `Scenario` and two load tests, the first compared with main.
+    Load,
 }
 
 const DEMO_MAIN_AT: &str = "4e1f2a0c9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
@@ -4938,6 +4941,202 @@ fn demo_benches(now: i64, running: bool) -> Vec<BenchView> {
     ]
 }
 
+/// Main's setup plan: waiting for its approval, or done with its SYSTEM section approved.
+pub fn demo_main_plan(done: bool) -> SetupPlan {
+    let state = if done {
+        StepState::Done
+    } else {
+        StepState::Missing
+    };
+    let step = |id: &str, title: &str, command: &str, network: bool| PlanStep {
+        id: id.into(),
+        title: title.into(),
+        command: command.into(),
+        place: StepPlace::Container,
+        network,
+        hint: None,
+        state: state.clone(),
+        approved: done,
+        tail: None,
+    };
+    SetupPlan {
+        recipe_hash: DEMO_RECIPE_HASH.into(),
+        steps: vec![
+            step(
+                STEP_STACK,
+                "Fetch dependencies",
+                "cargo fetch --locked",
+                true,
+            ),
+            step(
+                clusia_core::tests::STEP_TESTS,
+                "Build the tests",
+                "cargo test --no-run --workspace",
+                false,
+            ),
+        ],
+        commands: vec![PlanCommand {
+            key: "all".into(),
+            command: "cargo test --workspace".into(),
+        }],
+        commands_approved: done,
+        ready: done,
+        blocked: None,
+        system: done.then(|| demo_system_plan(true)),
+    }
+}
+
+/// The demo's load tests: `POST /oauth/token` compared with main, worse on p95, errors and
+/// memory; `GET /oauth/status` not run yet.
+pub fn demo_loads(now: i64) -> Vec<LoadView> {
+    use clusia_core::load::{LoadMode, load_hash, load_status};
+    let ms = |n: u64| n * 1_000_000;
+    let rows = vec![
+        demo_row(
+            Metric::P50,
+            (ms(11), ms(1)),
+            (ms(12), ms(1)),
+            3,
+            DeltaLabel::Same,
+            9,
+        ),
+        demo_row(
+            Metric::P95,
+            (ms(29), ms(3)),
+            (ms(47), ms(4)),
+            3,
+            DeltaLabel::Worse,
+            62,
+        ),
+        demo_row(
+            Metric::P99,
+            (ms(44), ms(6)),
+            (ms(88), ms(9)),
+            3,
+            DeltaLabel::Same,
+            100,
+        ),
+        demo_row(
+            Metric::RequestsPerSec,
+            (842_000, 20_000),
+            (801_000, 25_000),
+            3,
+            DeltaLabel::Same,
+            -5,
+        ),
+        MetricRow {
+            delta: Delta {
+                label: DeltaLabel::Worse,
+                percent: None,
+            },
+            ..demo_row(Metric::ErrorRate, (0, 0), (30, 10), 3, DeltaLabel::Worse, 0)
+        },
+        demo_row(
+            Metric::PeakMemory,
+            (81 * 1024, 2 * 1024),
+            (96 * 1024, 3 * 1024),
+            3,
+            DeltaLabel::Worse,
+            19,
+        ),
+        demo_row(Metric::AvgCpu, (620, 40), (640, 50), 3, DeltaLabel::Same, 3),
+    ];
+    let outcome = CompareOutcome::Done;
+    let verdict = clusia_core::cockpit::verdict(&rows, &outcome, None);
+    let mut pr = demo_side(
+        HEAD_SHA,
+        3,
+        3,
+        demo_series(60, 84, 96, 640),
+        vec![ErrorLine {
+            text: "503 token store busy".into(),
+            count: 41,
+            first_ms: 2_100,
+        }],
+    );
+    pr.pass = None;
+    let mut main = demo_side(DEMO_MAIN_AT, 3, 3, demo_series(60, 80, 81, 620), Vec::new());
+    main.pass = None;
+    let comparison = demo_comparison("demo-load-run", pr, main, rows, verdict, outcome, now);
+    let item = |slug: &str,
+                title: &str,
+                endpoint: &Endpoint,
+                inputs: Vec<InputView>,
+                body: Option<&str>,
+                comparison: Option<ComparisonView>| {
+        let support = ItemSupport::Ready;
+        let input_hash = format!("demo-load-{slug}");
+        let mut view = LoadView {
+            slug: slug.into(),
+            title: title.into(),
+            endpoint: format!(
+                "{} {}",
+                clusia_core::load::method_text(endpoint.method),
+                endpoint.path
+            ),
+            method: endpoint.method,
+            path: endpoint.path.clone(),
+            port: endpoint.port.clone(),
+            headers: endpoint.headers.clone(),
+            body: body.map(str::to_string),
+            params: endpoint.params.clone(),
+            inputs,
+            mode: LoadMode::Closed,
+            connections: clusia_core::load::LOAD_CONNECTIONS_DEFAULT,
+            secs: clusia_core::load::LOAD_SECS_DEFAULT,
+            warmup_secs: clusia_core::load::LOAD_WARMUP_DEFAULT,
+            rounds: clusia_core::load::LOAD_ROUNDS_DEFAULT,
+            edited: false,
+            hash: load_hash(
+                &input_hash,
+                clusia_core::load::LOAD_ROUNDS_DEFAULT,
+                &support,
+            ),
+            support,
+            input_hash,
+            last: None,
+            comparison,
+            status: String::new(),
+        };
+        view.status = load_status(&view, false);
+        view
+    };
+    let endpoints = demo_endpoints();
+    let mut token = demo_input(
+        "refresh_token",
+        "refresh token",
+        InputKind::String,
+        "fake_rt_7c2e",
+    );
+    token.edited = true;
+    vec![
+        item(
+            "oauth-token",
+            "Refresh grants under concurrent callers",
+            &endpoints[0],
+            vec![
+                token,
+                demo_input(
+                    "grant_type",
+                    "grant type",
+                    InputKind::String,
+                    "refresh_token",
+                ),
+            ],
+            Some("grant_type={{grant_type}}&refresh_token={{refresh_token}}"),
+            Some(comparison),
+        ),
+        item(
+            "oauth-status",
+            "Status under polling",
+            &endpoints[1],
+            Vec::new(),
+            None,
+            None,
+        ),
+    ]
+}
+
 fn demo_copilot(now: i64, running: bool) -> CopilotView {
     let messages = if running {
         vec![CopilotMessage {
@@ -5008,6 +5207,9 @@ pub fn demo_cockpit(now: i64, state: DemoCockpit) -> CockpitView {
         first_build: false,
     };
     view.copilot = demo_copilot(now, running);
+    if state == DemoCockpit::Load {
+        view.loads = demo_loads(now);
+    }
     if running {
         let item = ItemRef {
             kind: ItemKind::Bench,
@@ -5024,44 +5226,12 @@ pub fn demo_cockpit(now: i64, state: DemoCockpit) -> CockpitView {
         });
     }
     if state == DemoCockpit::Main {
-        let step = |id: &str, title: &str, command: &str, network: bool| PlanStep {
-            id: id.into(),
-            title: title.into(),
-            command: command.into(),
-            place: StepPlace::Container,
-            network,
-            hint: None,
-            state: StepState::Missing,
-            approved: false,
-            tail: None,
-        };
         view.main.phase = MainPhase::NeedsSetup;
         view.main.first_build = true;
-        view.main.plan = Some(SetupPlan {
-            recipe_hash: DEMO_RECIPE_HASH.into(),
-            steps: vec![
-                step(
-                    STEP_STACK,
-                    "Fetch dependencies",
-                    "cargo fetch --locked",
-                    true,
-                ),
-                step(
-                    clusia_core::tests::STEP_TESTS,
-                    "Build the tests",
-                    "cargo test --no-run --workspace",
-                    false,
-                ),
-            ],
-            commands: vec![PlanCommand {
-                key: "all".into(),
-                command: "cargo test --workspace".into(),
-            }],
-            commands_approved: false,
-            ready: false,
-            blocked: None,
-            system: None,
-        });
+        view.main.plan = Some(demo_main_plan(false));
+    }
+    if state == DemoCockpit::Load {
+        view.main.plan = Some(demo_main_plan(true));
     }
     view
 }

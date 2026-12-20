@@ -14,7 +14,7 @@ use clusia_core::cockpit::{
     ScenarioView,
 };
 use clusia_core::printable::{printable, printable_lines};
-use clusia_core::tests::{Approve, RunnerKind, STEP_TESTS};
+use clusia_core::tests::{Approve, RunnerKind, STEP_SYSTEM, STEP_TESTS};
 
 use super::center::tab_strip;
 use super::views::{PURPOSE_SHOWN, TITLE_SHOWN, VALUE_SHOWN, shown};
@@ -31,6 +31,7 @@ use crate::screens::review::tests_tab::body::cockpit_open;
 use crate::screens::review::tests_tab::plan::{
     LABEL_WIDTH, RowKind, SECTION, Spawner, StepRow, command_rows, draw_step, labelled, step_rows,
 };
+use crate::screens::review::tests_tab::plan_system::{SystemSection, draw_section, system_section};
 use crate::theme::Swatch;
 use crate::ui::kit::{
     Stroke, Type, Variant, button, disabled_button, divider, panel, text, wrapped_text,
@@ -83,6 +84,8 @@ pub(in crate::screens::review::tests_tab) struct PrepareView {
     pub commands: Vec<(&'static str, String)>,
     pub uses: Vec<(&'static str, String)>,
     pub recipe_hash: String,
+    /// The SYSTEM section, when main's plan has one: main's system is approved with the rest.
+    pub system: Option<SystemSection>,
 }
 
 /// `text` cut to `SCRIPT_MAX_BYTES` characters, and how many whole lines the cut took away.
@@ -235,6 +238,7 @@ impl PrepareView {
             commands: command_rows(plan),
             uses,
             recipe_hash: plan.recipe_hash.clone(),
+            system: system_section(plan),
         })
     }
 }
@@ -263,6 +267,10 @@ pub(in crate::screens::review::tests_tab) fn main_approval(
         .map(|s| s.id.clone())
         .collect();
     ids.push(STEP_TESTS.to_string());
+    if let Some(system) = view.system.as_ref().filter(|s| s.open() && !s.approved) {
+        ids.extend(system.approvable().map(|s| s.id.clone()));
+        ids.push(STEP_SYSTEM.to_string());
+    }
     Some((view.recipe_hash.clone(), Approve::Steps(ids)))
 }
 
@@ -1060,6 +1068,9 @@ fn draw_main(
             labelled(b, fonts, label, LABEL_WIDTH, |c| {
                 c.spawn(wrapped_text(fonts, value.clone(), Type::BODY));
             });
+        }
+        if let Some(section) = &view.system {
+            draw_section(b, fonts, false, section, None, false);
         }
     });
     let approvable = main_approval(view, &checked_of(view)).is_some();
