@@ -1,8 +1,8 @@
 //! The Homebrew formula builds the four programs from source and leaves every change to the
 //! system (the app bundle, launchd, the Keychain) to `clusia install`.
 
-const FORMULA: &str = include_str!("../../../packaging/homebrew/clusia.rb");
-const WORKSPACE: &str = include_str!("../../../Cargo.toml");
+const FORMULA: &str = include_str!("../../../../packaging/homebrew/clusia.rb");
+const WORKSPACE: &str = include_str!("../../../../Cargo.toml");
 
 fn caveats() -> &'static str {
     FORMULA

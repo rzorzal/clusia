@@ -424,6 +424,6 @@ fn the_readme_and_the_formula_lead_with_the_one_command() {
     assert!(readme.contains("CLUSIA_DRY_RUN"));
     assert!(readme.contains("| bash -s -- --no-brew"));
     assert!(!readme.contains("needs no admin rights"));
-    let formula = include_str!("../../../packaging/homebrew/clusia.rb");
+    let formula = include_str!("../../../../packaging/homebrew/clusia.rb");
     assert!(formula.contains("install.sh | bash"));
 }
