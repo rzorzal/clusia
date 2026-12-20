@@ -35,9 +35,9 @@ use clusia_testrun::log::{CappedLog, Tail};
 use clusia_testrun::names::{self, LabelKind};
 use clusia_testrun::recipe::{HealthSpec, Recipe, SystemSpec};
 use clusia_testrun::system::{
-    LogRing, SystemJob, SystemNames, forwarder_steps, health_exec_args, log_stream_args,
-    network_steps, parse_service_exit, pick_ports, port_args, remove_system, service_ps_args,
-    system_names, system_steps, wait_args,
+    LogRing, SystemJob, SystemNames, forwarder_steps, free_on_loopback, health_exec_args,
+    host_ports_to_ask, log_stream_args, network_steps, parse_service_exit, pick_ports, port_args,
+    remove_system, service_ps_args, system_names, system_steps, wait_args,
 };
 use tokio::task::JoinHandle;
 
@@ -1138,6 +1138,19 @@ macro_rules! step {
     };
 }
 
+/// Creates the forwarder, puts it on the internal network too, and starts it: the calls of
+/// `start_forwarder`, one by one, so a failure keeps its command and exit code.
+async fn forwarder_up(start: &Start, job: &SystemJob) -> Step<()> {
+    for args in forwarder_steps(job) {
+        match start.call(args).await {
+            Step::Done(_) => {}
+            Step::Failed(failure) => return Step::Failed(failure),
+            Step::Stopped => return Step::Stopped,
+        }
+    }
+    Step::Done(())
+}
+
 /// The stop came while the system was starting: what it made goes, and it ends `Stopped`.
 async fn stopped_while_starting(start: &Start) {
     stop_start(
@@ -1431,8 +1444,9 @@ async fn run_start(
         step!(start, start.call(args).await);
     }
 
-    let record = env::load(&shared, &pr);
+    let mut record = env::load(&shared, &pr);
     let network = record.system.network;
+    let remembered = std::mem::take(&mut record_of(&mut record, accepted.side).ports);
     let config = shared.config.read().await.tests.clone();
     let (cpus, memory_mb) = work::limits(shared.test_exec.as_ref(), &start.docker, &config).await;
     let mut env_list =
@@ -1455,12 +1469,13 @@ async fn run_start(
         fail(&shared, &pr, run_id, failure).await;
         return;
     };
-    let job = SystemJob {
+    let mut job = SystemJob {
         names: names.clone(),
         image,
         start: accepted.spec.start.clone(),
         env: env_list,
         ports: accepted.spec.ports.iter().map(|p| p.port).collect(),
+        host_ports: BTreeMap::new(),
         network,
         cpus: Some(cpus),
         memory_mb: Some(memory_mb),
@@ -1502,8 +1517,34 @@ async fn run_start(
     with_run(&shared, &pr, run_id, |run| {
         run.running_since = Some(now_unix())
     });
-    for args in forwarder_steps(&job) {
-        step!(start, start.call(args).await);
+    // The host ports of the last start are asked for again when still free; checked just
+    // before the forwarder publishes, so another program has the least time to take one.
+    job.host_ports = host_ports_to_ask(&remembered, &job.ports, free_on_loopback);
+    match forwarder_up(&start, &job).await {
+        Step::Done(()) => {}
+        Step::Stopped => {
+            stopped_while_starting(&start).await;
+            return;
+        }
+        // The engine refused a remembered port taken since the check: the half-made
+        // forwarder goes, and a new one takes ports the engine picks.
+        Step::Failed(_) if !job.host_ports.is_empty() => {
+            let rm = ["rm", "-f", &names.forwarder].map(String::from).to_vec();
+            let rm = start.docker.command(rm);
+            let gone = start
+                .race(shared.test_exec.output(&rm, SYSTEM_CALL_TIMEOUT))
+                .await;
+            if gone.is_none() {
+                stopped_while_starting(&start).await;
+                return;
+            }
+            job.host_ports.clear();
+            step!(start, forwarder_up(&start, &job).await);
+        }
+        Step::Failed(failure) => {
+            fail(&shared, &pr, run_id, *failure).await;
+            return;
+        }
     }
     let port_args = port_args(&names);
     let out = step!(start, start.call(port_args.clone()).await);
@@ -1516,6 +1557,13 @@ async fn run_start(
             return;
         }
     };
+    if !start
+        .update_record(|record| record_of(record, side).ports = mapped.clone())
+        .await
+    {
+        stopped_while_starting(&start).await;
+        return;
+    }
     with_run(&shared, &pr, run_id, |run| {
         for port in &mut run.ports {
             port.host_port = mapped.get(&port.port).copied();
@@ -3591,6 +3639,123 @@ mod tests {
         let off = system_of(set_system_network(&lab.shared, &pr(7), false, &hash).await);
         assert!(!off.network);
         assert_eq!(lab.ran().len(), calls);
+    }
+
+    fn ports_of(view: &SystemView) -> BTreeMap<u16, u16> {
+        view.ports
+            .iter()
+            .map(|p| (p.port, p.host_port.expect("a mapped port")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_restart_asks_for_the_host_ports_of_the_last_start() {
+        let free = free_ports(2);
+        let (a, b) = (free[0], free[1]);
+        let (lab, _api) = system_lab_without_health_with(vec![], |x| {
+            x.on(
+                "docker",
+                &["port"],
+                FakeReply::ok(format!(
+                    "8080/tcp -> 127.0.0.1:{a}\n9090/tcp -> 127.0.0.1:{b}\n"
+                )),
+            );
+        })
+        .await;
+        start(&lab, false).await;
+        let first = until_state(&lab, |v| v.state == SystemState::Running).await;
+        let kept = BTreeMap::from([(8080, a), (9090, b)]);
+        assert_eq!(ports_of(&first), kept);
+        assert_eq!(env::load(&lab.shared, &pr(7)).system.ports, kept);
+
+        let hash = plan_of(&lab, 7).await.recipe_hash;
+        restart_system(&lab.shared, &pr(7), RunSide::Pr, &hash).await;
+        until_state(&lab, |v| {
+            v.state == SystemState::Running && published(&lab, &fwd(7)).len() == 2
+        })
+        .await;
+        assert_eq!(
+            published(&lab, &fwd(7)),
+            [
+                vec!["127.0.0.1::8080".to_string(), "127.0.0.1::9090".into()],
+                vec![format!("127.0.0.1:{a}:8080"), format!("127.0.0.1:{b}:9090")],
+            ]
+        );
+        assert_eq!(env::load(&lab.shared, &pr(7)).system.ports, kept);
+    }
+
+    fn fwd(n: u64) -> String {
+        format!("{}-fwd", system_base(n))
+    }
+
+    async fn remember(lab: &lab::Lab, side: RunSide, ports: BTreeMap<u16, u16>) {
+        assert!(
+            env::update_record(&lab.shared, &pr(7), |record| {
+                record_of(record, side).ports = ports
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_left_to_the_engine_and_its_new_port_is_remembered() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let free = free_ports(1)[0];
+        let (lab, _api) = system_lab_without_health().await;
+        remember(
+            &lab,
+            RunSide::Pr,
+            BTreeMap::from([(8080, taken), (9090, free)]),
+        )
+        .await;
+        start(&lab, false).await;
+        let running = until_state(&lab, |v| v.state == SystemState::Running).await;
+        assert_eq!(
+            published(&lab, &fwd(7)),
+            [vec![
+                "127.0.0.1::8080".to_string(),
+                format!("127.0.0.1:{free}:9090")
+            ]]
+        );
+        let now = ports_of(&running);
+        assert_ne!(now[&8080], taken);
+        assert_eq!(env::load(&lab.shared, &pr(7)).system.ports, now);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_port_the_engine_refuses_falls_back_to_one_it_picks() {
+        let free = free_ports(2);
+        let (a, b) = (free[0], free[1]);
+        let refusal = format!(
+            "Error response from daemon: driver failed programming external connectivity: \
+             Bind for 127.0.0.1:{a} failed: port is already allocated"
+        );
+        let (lab, _api) = system_lab_without_health_with(vec![], |x| {
+            x.on_sequence(
+                "docker",
+                &["start", &fwd(7)],
+                vec![FakeReply::fail(125, refusal), FakeReply::ok("")],
+            );
+        })
+        .await;
+        remember(&lab, RunSide::Pr, BTreeMap::from([(8080, a), (9090, b)])).await;
+        start(&lab, false).await;
+        let running = until_state(&lab, |v| v.state == SystemState::Running).await;
+        assert_eq!(
+            published(&lab, &fwd(7)),
+            [
+                vec![format!("127.0.0.1:{a}:8080"), format!("127.0.0.1:{b}:9090")],
+                vec!["127.0.0.1::8080".to_string(), "127.0.0.1::9090".into()],
+            ]
+        );
+        let rm = ["rm", "-f", &fwd(7)].map(String::from).to_vec();
+        assert!(docker_calls(&lab, "rm").contains(&rm));
+        assert_eq!(
+            env::load(&lab.shared, &pr(7)).system.ports,
+            ports_of(&running)
+        );
     }
 
     #[tokio::test]

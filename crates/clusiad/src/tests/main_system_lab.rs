@@ -24,8 +24,8 @@ use super::send_lab::{endpoint, stored_endpoints};
 use super::system::{SystemRun, mapped_host_ports, system_view};
 use super::system_http::guard;
 use super::system_lab::{
-    PS_RUNNING, approve_system, docker_calls, fake_system, generate_answer_with, mock_api,
-    system_section, with_services,
+    PS_RUNNING, approve_system, docker_calls, fake_system, free_ports, generate_answer_with,
+    mock_api, published, system_section, with_services,
 };
 use super::*;
 
@@ -589,4 +589,54 @@ async fn the_sweep_keeps_a_live_main_system() {
         ]],
         "only the orphan goes"
     );
+}
+
+#[tokio::test]
+async fn main_and_the_pull_request_keep_their_own_host_ports() {
+    let main = main_lab().await;
+    let lab = &main.lab;
+    let free = free_ports(4);
+    let asked = |side: RunSide| match side {
+        RunSide::Pr => std::collections::BTreeMap::from([(8080, free[0]), (9090, free[1])]),
+        RunSide::Main => std::collections::BTreeMap::from([(8080, free[2]), (9090, free[3])]),
+    };
+    assert!(
+        env::update_record(&lab.shared, &pr(7), |record| {
+            record.system.ports = asked(RunSide::Pr);
+            record.main_system.ports = asked(RunSide::Main);
+        })
+        .await
+    );
+    running(lab, RunSide::Pr).await;
+    running(lab, RunSide::Main).await;
+    for side in [RunSide::Pr, RunSide::Main] {
+        let wanted: Vec<String> = asked(side)
+            .iter()
+            .map(|(port, host)| format!("127.0.0.1:{host}:{port}"))
+            .collect();
+        assert_eq!(
+            published(lab, &names_of(side, false).forwarder),
+            [wanted],
+            "{side:?}"
+        );
+    }
+    let record = env::load(&lab.shared, &pr(7));
+    let pair = |port: u16| std::collections::BTreeMap::from([(8080, port), (9090, port + 1)]);
+    assert_eq!(record.system.ports, pair(main.pr_port()));
+    assert_eq!(record.main_system.ports, pair(main.main_port()));
+    for side in [RunSide::Pr, RunSide::Main] {
+        stop_system(&lab.shared, &pr(7), side).await;
+        until_side(lab, side, |v| {
+            matches!(v.state, SystemState::Stopped { .. })
+        })
+        .await;
+    }
+    let record = env::load(&lab.shared, &pr(7));
+    assert_eq!(
+        record.system.ports,
+        pair(main.pr_port()),
+        "a stop keeps them"
+    );
+    assert_eq!(record.main_system.ports, pair(main.main_port()));
+    quiet(lab).await;
 }
