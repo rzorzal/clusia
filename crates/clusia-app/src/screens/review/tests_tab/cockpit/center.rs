@@ -22,6 +22,7 @@ use clusia_core::functions::check_value;
 use clusia_core::printable::{printable, printable_lines};
 
 use super::frame::{CockpitCenter, CockpitCenterFoot, CockpitErrors, FrameBuilt, failed_line};
+use super::load::{self, LoadField, LoadFoot};
 use super::views::{CenterView, PURPOSE_SHOWN, TITLE_SHOWN, VALUE_SHOWN, center_view, shown};
 use super::{CockpitModal, CockpitModel, CockpitModels, Field, FieldKey};
 use crate::agent_name;
@@ -320,7 +321,19 @@ pub fn shown_action(model: &CockpitModel, item: &ItemRef) -> ActionView {
             };
             (&s.support, Some(s.approval), s.hash.clone())
         }
-        _ => {
+        ItemKind::Load => {
+            let Some(l) = model
+                .view
+                .as_ref()
+                .and_then(|v| v.loads.iter().find(|l| l.slug == item.id))
+            else {
+                return ActionView::Blocked {
+                    reason: String::new(),
+                };
+            };
+            (&l.support, None, l.hash.clone())
+        }
+        ItemKind::Bench => {
             let Some(b) = bench_of(model, &item.id) else {
                 return ActionView::Blocked {
                     reason: String::new(),
@@ -453,7 +466,7 @@ pub(super) fn scenario_form(model: &CockpitModel, s: &ScenarioView) -> ScenarioF
 
 /// The choices a segmented control draws: at most four, each short and plain. A text field
 /// otherwise, which takes any choice typed.
-fn segment_choices(input: &Input) -> Option<Vec<String>> {
+pub(super) fn segment_choices(input: &Input) -> Option<Vec<String>> {
     match input.kind {
         InputKind::Boolean => Some(vec!["true".into(), "false".into()]),
         InputKind::OneOf
@@ -696,6 +709,8 @@ pub struct FootView {
     pub rounds: Option<NumberRow>,
     pub alternated: bool,
     pub on_main: bool,
+    /// The run's note, the way to the system and main's system, for a load test.
+    pub load: Option<LoadFoot>,
 }
 
 #[derive(Component)]
@@ -704,25 +719,38 @@ pub struct FootBuilt(FootView);
 /// What the foot draws for the item the center shows, if it shows one.
 pub fn foot_view(model: &CockpitModel, agent: &str, now: i64) -> Option<FootView> {
     let center = center_view(model, agent, now);
+    let action = center.action?;
+    let load = model.selected_load().map(|l| {
+        let reason = match &action {
+            ActionView::Run { reason, .. } => reason.as_deref(),
+            _ => None,
+        };
+        let mut foot = load::load_foot(model, l, reason);
+        if !matches!(action, ActionView::Run { .. }) {
+            foot.note = None;
+        }
+        foot
+    });
     Some(FootView {
         item: center.item?,
         errors: center.errors,
-        action: center.action?,
+        action,
         rounds: center.form.as_ref().map(|f| f.rounds.clone()),
         alternated: model.on_main,
         on_main: model.on_main,
+        load,
     })
 }
 
-const LABEL_WIDTH: f32 = 110.0;
-const FIELD_WIDTH: f32 = 150.0;
-const NUMBER_WIDTH: f32 = 90.0;
+pub(super) const LABEL_WIDTH: f32 = 110.0;
+pub(super) const FIELD_WIDTH: f32 = 150.0;
+pub(super) const NUMBER_WIDTH: f32 = 90.0;
 /// A value longer than this gets a row of its own and a wide field.
 const LONG_VALUE: usize = 16;
-const WHOLE_WIDTH: f32 = 340.0;
+pub(super) const WHOLE_WIDTH: f32 = 340.0;
 const SECTION_GAP: f32 = 14.0;
 
-const PATH: Type = Type {
+pub(super) const PATH: Type = Type {
     size: 12.0,
     weight: 400,
     ink: Swatch::Faint,
@@ -745,14 +773,12 @@ fn field_key_of(item: &ItemRef, name: &str) -> FieldKey {
 /// committed, or refused. The key is the field's name.
 fn kept_text(
     model: &CockpitModel,
-    item: &ItemRef,
-    name: &str,
+    key: &FieldKey,
     text: &EditableText,
     kept: &Kept,
 ) -> Option<String> {
     let value = text.value().to_string();
-    (value != kept.committed || model.field_errors.contains_key(&field_key_of(item, name)))
-        .then_some(value)
+    (value != kept.committed || model.field_errors.contains_key(key)).then_some(value)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -766,6 +792,7 @@ pub fn fill_center(
     focus: Res<InputFocus>,
     scenario_fields: Query<(&ScenarioField, &EditableText, &Kept)>,
     bench_fields: Query<(&BenchField, &EditableText, &Kept)>,
+    load_fields: Query<(&LoadField, &EditableText, &Kept)>,
     regions: Query<(Entity, &CockpitCenter, Option<&CenterBuilt>)>,
 ) {
     let now = clock.now();
@@ -796,7 +823,7 @@ pub fn fill_center(
             for (f, text, kept) in &scenario_fields {
                 if f.pr == *pr
                     && f.scenario == item.id
-                    && let Some(v) = kept_text(model, &item, &f.name, text, kept)
+                    && let Some(v) = kept_text(model, &field_key_of(&item, &f.name), text, kept)
                 {
                     typed.insert(f.name.clone(), v);
                 }
@@ -804,7 +831,19 @@ pub fn fill_center(
             for (f, text, kept) in &bench_fields {
                 if f.pr == *pr
                     && f.function == item.id
-                    && let Some(v) = kept_text(model, &item, &f.name, text, kept)
+                    && let Some(v) = kept_text(model, &field_key_of(&item, &f.name), text, kept)
+                {
+                    typed.insert(f.name.clone(), v);
+                }
+            }
+            for (f, text, kept) in &load_fields {
+                let key = FieldKey {
+                    item: item.clone(),
+                    field: load::field_of(&f.name),
+                };
+                if f.pr == *pr
+                    && f.load == item.id
+                    && let Some(v) = kept_text(model, &key, text, kept)
                 {
                     typed.insert(f.name.clone(), v);
                 }
@@ -820,6 +859,13 @@ pub fn fill_center(
                             .get(e)
                             .ok()
                             .filter(|(f, ..)| f.pr == *pr && f.function == item.id)
+                            .map(|(f, ..)| f.name.clone())
+                    })
+                    .or_else(|| {
+                        load_fields
+                            .get(e)
+                            .ok()
+                            .filter(|(f, ..)| f.pr == *pr && f.load == item.id)
                             .map(|(f, ..)| f.name.clone())
                     })
             });
@@ -873,7 +919,7 @@ pub fn fill_foot(
         if same_item {
             for (f, text, kept) in &rounds {
                 if f.pr == *pr && f.item == view.item {
-                    typed = kept_text(model, &view.item, "rounds", text, kept);
+                    typed = kept_text(model, &field_key_of(&view.item, "rounds"), text, kept);
                 }
             }
             focused = focus
@@ -889,7 +935,7 @@ pub fn fill_foot(
     }
 }
 
-fn section_head(p: &mut Spawner, fonts: &UiFonts, title: &str, note: Option<&str>) {
+pub(super) fn section_head(p: &mut Spawner, fonts: &UiFonts, title: &str, note: Option<&str>) {
     p.spawn(Node {
         width: percent(100),
         justify_content: JustifyContent::SpaceBetween,
@@ -907,7 +953,7 @@ fn section_head(p: &mut Spawner, fonts: &UiFonts, title: &str, note: Option<&str
 
 /// A text field that keeps what was typed, takes the focus back after a redraw and shows a
 /// changed value with the green border.
-fn editable<B: Bundle>(
+pub(super) fn editable<B: Bundle>(
     p: &mut Spawner,
     fonts: &UiFonts,
     saved: &str,
@@ -937,7 +983,7 @@ fn editable<B: Bundle>(
     }
 }
 
-fn error_line(p: &mut Spawner, fonts: &UiFonts, error: &Option<String>) {
+pub(super) fn error_line(p: &mut Spawner, fonts: &UiFonts, error: &Option<String>) {
     if let Some(error) = error {
         p.spawn(Node {
             padding: UiRect::left(px(LABEL_WIDTH + 8.0)),
@@ -952,7 +998,7 @@ fn error_line(p: &mut Spawner, fonts: &UiFonts, error: &Option<String>) {
 }
 
 /// A label with its field and the error under it; two of these make a row of the grid.
-fn cell(
+pub(super) fn cell(
     p: &mut Spawner,
     fonts: &UiFonts,
     label: &str,
@@ -988,7 +1034,7 @@ fn cell(
     });
 }
 
-fn grid<'a>(p: &'a mut Spawner) -> EntityCommands<'a> {
+pub(super) fn grid<'a>(p: &'a mut Spawner) -> EntityCommands<'a> {
     p.spawn(Node {
         width: percent(100),
         flex_wrap: FlexWrap::Wrap,
@@ -1019,6 +1065,7 @@ fn draw_center(
     })
     .with_children(|body| {
         let scenario = view.form.is_some();
+        let load = view.load.is_some();
         body.spawn(Node {
             width: percent(100),
             justify_content: JustifyContent::SpaceBetween,
@@ -1043,7 +1090,7 @@ fn draw_center(
                 ..default()
             })
             .with_child(wrapped_text(fonts, view.title.clone(), title));
-            if scenario {
+            if scenario || load {
                 row.spawn(Node {
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::FlexEnd,
@@ -1059,6 +1106,10 @@ fn draw_center(
                             ..default()
                         })
                         .with_children(|links| {
+                            if load {
+                                load::draw_links(links, fonts, pr, &item.id, view.edited);
+                                return;
+                            }
                             if view.edited {
                                 links.spawn((
                                     button(fonts, "Reset", Variant::Ghost),
@@ -1099,6 +1150,9 @@ fn draw_center(
         }
         if let Some(bench) = &view.bench {
             draw_bench(body, fonts, pr, bench, focused, typed);
+        }
+        if let Some(form) = &view.load {
+            load::draw_form(body, fonts, pr, form, focused, typed);
         }
     });
 }
@@ -1599,6 +1653,9 @@ fn draw_action(
                 r.spawn(text(fonts, note, Type::MUTED));
             });
         }
+        if let Some(note) = view.load.as_ref().and_then(|l| l.note.as_ref()) {
+            row.spawn(text(fonts, note.clone(), Type::MUTED));
+        }
         if view.item.kind == ItemKind::Scenario {
             row.spawn(Node {
                 flex_grow: 1.0,
@@ -1628,10 +1685,13 @@ fn draw_action(
     {
         p.spawn(text(fonts, error.clone(), Type::META.ink(Swatch::Orange)));
     }
+    if let Some(foot) = &view.load {
+        load::draw_foot(p, fonts, pr, foot);
+    }
 }
 
 /// Whether the review may send; a toast says why not.
-fn may_send(
+pub(super) fn may_send(
     tabs: &ReviewTabs,
     app_model: &Model,
     pr: &PrRef,
@@ -1824,7 +1884,7 @@ fn on_write_bench_values(
 }
 
 /// Sends what a commit asked for, or leaves its message under the field.
-fn send(asks: &mut Asks, result: Result<Option<Ask>, String>) {
+pub(super) fn send(asks: &mut Asks, result: Result<Option<Ask>, String>) {
     if let Ok(Some(ask)) = result {
         asks.send(ask);
     }
@@ -1857,7 +1917,7 @@ fn on_choice(
 }
 
 /// The raw value a field's printable text stands for, when the text was not changed.
-fn raw_or(saved: Option<&str>, typed: &str) -> String {
+pub(super) fn raw_or(saved: Option<&str>, typed: &str) -> String {
     match saved {
         Some(saved) if shown(saved, VALUE_SHOWN) == typed => saved.to_string(),
         _ => typed.to_string(),

@@ -165,7 +165,7 @@ pub(super) fn system_approval(view: &PlanView) -> Approve {
 pub(super) fn draw_section(
     body: &mut Spawner,
     fonts: &UiFonts,
-    view: &PlanView,
+    system_checked: bool,
     section: &SystemSection,
     with_checkbox: Option<&PrRef>,
     focused: bool,
@@ -180,7 +180,7 @@ pub(super) fn draw_section(
         if let Some(pr) = with_checkbox {
             if section.open() {
                 let mut b = caption.spawn((
-                    checkbox(view.system_checked),
+                    checkbox(system_checked),
                     SystemCheckBox(pr.clone()),
                     observe(on_toggle_system),
                 ));

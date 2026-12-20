@@ -9,6 +9,7 @@ pub mod compare;
 pub mod copilot;
 pub mod frame;
 pub mod list;
+pub mod load;
 pub mod modals;
 pub mod views;
 
@@ -19,12 +20,15 @@ use clusia_core::PrRef;
 use clusia_core::cockpit::{
     BenchInput, BenchView, COCKPIT_CHANGED, CockpitActivity, CockpitScope, CockpitView, ItemKind,
     ItemRef, ItemSupport, MAIN_FIRST, MainPhase, NEW_FUNCTION, NO_SCENARIOS, RunSide, SERIES_MAX,
-    Sample, ScenarioApproval, ScenarioInput, ScenarioScript, ScenarioView,
+    SERVICES_ON_MAIN, Sample, ScenarioApproval, ScenarioInput, ScenarioScript, ScenarioView,
 };
 use clusia_core::functions::FunctionChange;
+use clusia_core::load::{LOAD_NEEDS_MAIN, LOAD_NEEDS_SYSTEM, LoadInput, LoadView};
 use clusia_core::printable::printable;
+use clusia_core::system::{SystemState, SystemView};
 
 use super::functions::{self, FunctionsModels};
+use super::system::SystemModels;
 use super::{TestsModels, body};
 use crate::bridge::{
     Ask, Asks, CockpitAskKind, CockpitTell, DEMO_NOT_SENT, NOT_SENT, TOAST_SECS, Toast, Toasts,
@@ -42,6 +46,12 @@ pub enum Field {
     Rounds,
     Warmup,
     Secs,
+    Connections,
+    /// "as fast as it goes", or requests a second.
+    Rate,
+    /// A header's value, by the header's name.
+    Header(String),
+    Body,
 }
 
 /// A field of one item: where an error shows and which save an answer belongs to.
@@ -144,6 +154,25 @@ pub struct CockpitModel {
     pub dismissed_failed: Option<String>,
     /// Mirrored: the Auto Tests or the function cases are busy.
     pub tests_busy: bool,
+    /// Mirrored: the recipe has `[services]`, which scenarios and benchmarks cannot run on main.
+    pub services: bool,
+    /// Mirrored: the state of the pull request's system, once it was read.
+    pub pr_system: Option<SystemState>,
+    /// Mirrored: the ids of the changed endpoints the pull request's system knows.
+    pub endpoints: Vec<String>,
+    /// Main's system, as the daemon last told it.
+    pub main_system: Option<SystemView>,
+    /// How many main's-system events were applied: a reply asked before one of them is older.
+    pub main_changes: u64,
+    /// The asks about main's system whose answer is a view, in send order, with `main_changes`
+    /// when each went out.
+    pub main_awaiting: VecDeque<(CockpitAskKind, u64)>,
+    pub main_asked: bool,
+    pub main_asked_head: Option<String>,
+    /// The start or stop of main's system in flight.
+    pub main_pending: Option<CockpitAskKind>,
+    /// Why the last start or stop of main's system was refused, printable.
+    pub main_error: Option<String>,
 }
 
 impl CockpitModel {
@@ -171,6 +200,14 @@ impl CockpitModel {
             .find(|b| b.slug == item.id)
     }
 
+    pub fn selected_load(&self) -> Option<&LoadView> {
+        let item = self
+            .selected
+            .as_ref()
+            .filter(|i| i.kind == ItemKind::Load)?;
+        self.view.as_ref()?.loads.iter().find(|l| l.slug == item.id)
+    }
+
     /// The item the activity is running.
     pub fn running_item(&self) -> Option<&ItemRef> {
         match self.view.as_ref()?.activity.as_ref()? {
@@ -194,7 +231,7 @@ impl CockpitModel {
         self.view.as_ref().is_some_and(|v| match item.kind {
             ItemKind::Scenario => v.scenarios.iter().any(|s| s.slug == item.id),
             ItemKind::Bench => v.benches.iter().any(|b| b.slug == item.id),
-            ItemKind::Load => false,
+            ItemKind::Load => v.loads.iter().any(|l| l.slug == item.id),
         })
     }
 
@@ -342,7 +379,51 @@ impl CockpitModel {
                     },
                 }))
             }
-            ItemKind::Load => Ok(None),
+            ItemKind::Load => {
+                let Some(l) = view.loads.iter().find(|l| l.slug == item.id) else {
+                    return Ok(None);
+                };
+                let text = |field: Field| {
+                    edits
+                        .get(&FieldKey {
+                            item: item.clone(),
+                            field,
+                        })
+                        .cloned()
+                };
+                let mut headers = l.headers.clone();
+                for (k, v) in &edits {
+                    if let Field::Header(name) = &k.field {
+                        headers.insert(name.clone(), v.clone());
+                    }
+                }
+                let mode = text(Field::Rate)
+                    .and_then(|t| load::rate_mode(&t).ok())
+                    .unwrap_or(l.mode);
+                Ok(Some(Ask::SaveLoad {
+                    pr: pr.clone(),
+                    load: l.slug.clone(),
+                    input: LoadInput {
+                        values: values(
+                            l.inputs
+                                .iter()
+                                .map(|i| (i.input.name.clone(), i.value.clone()))
+                                .collect(),
+                        ),
+                        mode: Some(mode),
+                        connections: Some(number(Field::Connections).unwrap_or(l.connections)),
+                        secs: Some(number(Field::Secs).unwrap_or(l.secs)),
+                        warmup_secs: Some(number(Field::Warmup).unwrap_or(l.warmup_secs)),
+                        rounds: Some(number(Field::Rounds).unwrap_or(l.rounds)),
+                        headers: Some(headers),
+                        body: Some(
+                            text(Field::Body)
+                                .or_else(|| l.body.clone())
+                                .unwrap_or_default(),
+                        ),
+                    },
+                }))
+            }
         }
     }
 
@@ -465,7 +546,11 @@ impl CockpitModel {
                     .iter()
                     .find(|b| b.slug == item.id)
                     .map(|b| b.hash.clone()),
-                ItemKind::Load => None,
+                ItemKind::Load => v
+                    .loads
+                    .iter()
+                    .find(|l| l.slug == item.id)
+                    .map(|l| l.hash.clone()),
             },
         });
         let Some(seen) = seen.filter(|_| !self.busy()) else {
@@ -493,7 +578,11 @@ impl CockpitModel {
                 .iter()
                 .find(|b| b.slug == item.id)
                 .map(|b| &b.support),
-            ItemKind::Load => None,
+            ItemKind::Load => view
+                .loads
+                .iter()
+                .find(|l| l.slug == item.id)
+                .map(|l| &l.support),
         }
     }
 
@@ -511,6 +600,7 @@ impl CockpitModel {
         if self.busy() {
             return Some("The QA cockpit is running".into());
         }
+        let load = item.is_some_and(|i| i.kind == ItemKind::Load);
         match item {
             None => {
                 let any = self.view.as_ref().is_some_and(|v| {
@@ -542,17 +632,64 @@ impl CockpitModel {
                 {
                     return Some(NEW_FUNCTION.into());
                 }
+                if load && self.pr_system != Some(SystemState::Running) {
+                    return Some(LOAD_NEEDS_SYSTEM.into());
+                }
             }
         }
         if !on_main {
             return None;
         }
+        // Main's own services come up with main's system, so only load tests run on main with
+        // a recipe that has them.
+        if self.services && !load {
+            return Some(SERVICES_ON_MAIN.into());
+        }
         match self.view.as_ref().map(|v| &v.main.phase) {
             Some(MainPhase::Unavailable { reason }) => Some(reason.clone()),
             Some(MainPhase::NotCreated) | None => None,
-            Some(MainPhase::Ready) => None,
+            Some(MainPhase::Ready) => (load
+                && self.main_system.as_ref().map(|s| &s.state) != Some(&SystemState::Running))
+            .then(|| LOAD_NEEDS_MAIN.into()),
             Some(_) => Some(MAIN_FIRST.into()),
         }
+    }
+
+    /// The only way to build `GetMainSystem`.
+    pub fn ask_main_system(&mut self, pr: &PrRef, head: &str) -> Ask {
+        self.main_asked = true;
+        self.main_asked_head = Some(head.to_string());
+        self.main_awaiting
+            .push_back((CockpitAskKind::MainSystem, self.main_changes));
+        Ask::GetMainSystem(pr.clone())
+    }
+
+    /// A click on **Start main's system**: approved for main's plan as the window holds it.
+    pub fn click_start_main(&mut self, pr: &PrRef) -> Option<Ask> {
+        let hash = self.view.as_ref()?.main.plan.as_ref()?.recipe_hash.clone();
+        if self.main_pending.is_some() {
+            return None;
+        }
+        self.main_error = None;
+        self.main_pending = Some(CockpitAskKind::StartMain);
+        self.main_awaiting
+            .push_back((CockpitAskKind::StartMain, self.main_changes));
+        Some(Ask::StartMainSystem {
+            pr: pr.clone(),
+            recipe_hash: hash,
+        })
+    }
+
+    /// A click on main's **■ Stop**: never held back by a start in flight.
+    pub fn click_stop_main(&mut self, pr: &PrRef) -> Option<Ask> {
+        if self.main_pending == Some(CockpitAskKind::StopMain) {
+            return None;
+        }
+        self.main_error = None;
+        self.main_pending = Some(CockpitAskKind::StopMain);
+        self.main_awaiting
+            .push_back((CockpitAskKind::StopMain, self.main_changes));
+        Some(Ask::StopMainSystem(pr.clone()))
     }
 
     fn fall_back(&mut self) {
@@ -571,6 +708,12 @@ impl CockpitModel {
                     v.benches.first().map(|b| ItemRef {
                         kind: ItemKind::Bench,
                         id: b.slug.clone(),
+                    })
+                })
+                .or_else(|| {
+                    v.loads.first().map(|l| ItemRef {
+                        kind: ItemKind::Load,
+                        id: l.slug.clone(),
                     })
                 })
         });
@@ -738,8 +881,34 @@ impl CockpitModel {
                     CockpitAskKind::Approve => self.run_after_approve = None,
                     CockpitAskKind::Copilot => self.free_in_flight = false,
                     CockpitAskKind::Script => self.script_error = Some(printable(message)),
+                    CockpitAskKind::MainSystem
+                    | CockpitAskKind::StartMain
+                    | CockpitAskKind::StopMain => {
+                        if let Some(at) = self.main_awaiting.iter().position(|(k, _)| k == kind) {
+                            self.main_awaiting.remove(at);
+                        }
+                        if self.main_pending == Some(*kind) {
+                            self.main_pending = None;
+                        }
+                        if *kind != CockpitAskKind::MainSystem {
+                            self.main_error = Some(printable(message));
+                        }
+                    }
                     _ => {}
                 }
+            }
+            CockpitTell::MainLoaded { kind, view, .. } => {
+                let asked_at = self.main_awaiting.pop_front().map(|(_, at)| at);
+                if self.main_pending == Some(*kind) {
+                    self.main_pending = None;
+                }
+                if asked_at.is_none_or(|at| at == self.main_changes) {
+                    self.main_system = Some((**view).clone());
+                }
+            }
+            CockpitTell::MainChanged { view, .. } => {
+                self.main_changes += 1;
+                self.main_system = Some((**view).clone());
             }
         }
     }
@@ -770,6 +939,9 @@ impl CockpitModels {
             model.suggest_for = None;
             model.free_in_flight = false;
             model.script_asked = None;
+            model.main_asked = false;
+            model.main_awaiting.clear();
+            model.main_pending = None;
         }
     }
 }
@@ -849,6 +1021,37 @@ pub fn mirror_busy(
     }
 }
 
+/// Copies what the cockpit reads of the Tests view and the PR's system into its models, and wakes
+/// them only when a value changed.
+pub fn mirror_system(
+    mut cockpit: ResMut<CockpitModels>,
+    tests: Res<TestsModels>,
+    systems: Res<SystemModels>,
+) {
+    let mut wrote = false;
+    for (pr, m) in &mut cockpit.bypass_change_detection().0 {
+        let services = tests
+            .0
+            .get(pr)
+            .and_then(|t| t.view.as_ref()?.recipe.as_ref())
+            .is_some_and(|r| !r.services.is_empty());
+        let system = systems.0.get(pr).and_then(|s| s.view.as_ref());
+        let state = system.map(|s| s.state);
+        let endpoints: Vec<String> = system
+            .map(|s| s.endpoints.list.iter().map(|e| e.id.clone()).collect())
+            .unwrap_or_default();
+        if m.services != services || m.pr_system != state || m.endpoints != endpoints {
+            m.services = services;
+            m.pr_system = state;
+            m.endpoints = endpoints;
+            wrote = true;
+        }
+    }
+    if wrote {
+        cockpit.set_changed();
+    }
+}
+
 /// Adds the cockpit's resource and systems. Every region's fill system joins here, after the
 /// Tests body that holds its nodes.
 pub fn register(app: &mut App) {
@@ -864,6 +1067,11 @@ pub fn register(app: &mut App) {
                             .or_eager(resource_changed::<FunctionsModels>),
                     )
                     .after(functions::mirror_busy),
+                mirror_system.run_if(
+                    resource_changed::<CockpitModels>
+                        .or_eager(resource_changed::<TestsModels>)
+                        .or_eager(resource_changed::<SystemModels>),
+                ),
             )
                 .chain()
                 .after(ReviewSystems),
@@ -891,6 +1099,10 @@ pub fn register(app: &mut App) {
                 center::ask_script_when_needed.run_if(resource_changed::<CockpitModels>),
                 center::commit_scenario_fields.run_if(on_message::<FieldCommitted>),
                 center::commit_bench_fields.run_if(on_message::<FieldCommitted>),
+                load::commit_load_fields.run_if(on_message::<FieldCommitted>),
+                load::load_main_system.run_if(
+                    resource_changed::<CockpitModels>.or_eager(resource_changed::<TestsModels>),
+                ),
                 modals::run_after_approval.run_if(modals::run_after_due),
                 modals::open_cockpit_modals.run_if(frame::regions_changed),
                 modals::fill_approve.run_if(frame::regions_changed),

@@ -264,7 +264,10 @@ pub fn plots(view: &ChartView) -> Vec<Plot> {
 
 /// What the chart of the selected item draws, or `None` with no item selected.
 pub fn chart_drawn(model: &CockpitModel, agent: &str, now: i64) -> Option<ChartDrawn> {
-    if model.selected_scenario().is_none() && model.selected_bench().is_none() {
+    if model.selected_scenario().is_none()
+        && model.selected_bench().is_none()
+        && model.selected_load().is_none()
+    {
         return None;
     }
     let view = chart_view(model, agent, now);

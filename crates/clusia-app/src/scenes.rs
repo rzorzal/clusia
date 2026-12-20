@@ -537,7 +537,9 @@ fn tests_state(scene: Scene) -> Option<DemoTests> {
         | Scene::CockpitScenario
         | Scene::CockpitBench
         | Scene::CockpitApprove
-        | Scene::CockpitMain => DemoTests::Functions,
+        | Scene::CockpitMain
+        | Scene::CockpitLoad
+        | Scene::CockpitLoadMain => DemoTests::Functions,
         Scene::SystemIdle | Scene::SystemRunning | Scene::SystemUnhealthy => DemoTests::System,
         Scene::SystemSetup => DemoTests::SystemSetup,
         Scene::ConfigTests => DemoTests::Config,
@@ -598,6 +600,8 @@ fn functions_state(scene: Scene) -> Option<DemoFunctions> {
         | Scene::CockpitBench
         | Scene::CockpitApprove
         | Scene::CockpitMain
+        | Scene::CockpitLoad
+        | Scene::CockpitLoadMain
         | Scene::SystemIdle
         | Scene::SystemRunning
         | Scene::SystemUnhealthy
@@ -655,6 +659,7 @@ fn cockpit_state(scene: Scene) -> Option<DemoCockpit> {
         Scene::CockpitBench => DemoCockpit::BenchRunning,
         Scene::CockpitApprove => DemoCockpit::Approve,
         Scene::CockpitMain => DemoCockpit::Main,
+        Scene::CockpitLoad | Scene::CockpitLoadMain => DemoCockpit::Load,
         _ => return None,
     })
 }
@@ -662,7 +667,27 @@ fn cockpit_state(scene: Scene) -> Option<DemoCockpit> {
 /// Fills the cockpit model of `pr` with what the daemon would answer for `state`, and marks it
 /// as asked so the screen sends nothing. Each state also stages the selection, the script or
 /// the live samples its mockup shows.
-fn put_cockpit(world: &mut World, pr: &PrRef, now: i64, state: DemoCockpit) {
+fn put_cockpit(world: &mut World, pr: &PrRef, now: i64, state: DemoCockpit, scene: Scene) {
+    if state == DemoCockpit::Load {
+        // The load tests run against the PR's system, which the System sub-tab started.
+        put_system(world, pr, now, DemoSystem::Running);
+    } else {
+        // The cockpit reads the PR's system; these scenes show none, as if it was read.
+        let head = world.resource::<ReviewTabs>().0[pr]
+            .ready()
+            .map(|r| r.view.review.head_sha.clone());
+        let key = world
+            .resource::<TestsModels>()
+            .0
+            .get(pr)
+            .and_then(|t| t.view.as_ref())
+            .map(system_key);
+        let mut systems = world.resource_mut::<SystemModels>();
+        let model = systems.0.entry(pr.clone()).or_default();
+        model.asked = true;
+        model.asked_head = head;
+        model.asked_key = key;
+    }
     let head = world.resource::<ReviewTabs>().0[pr]
         .ready()
         .map(|r| r.view.review.head_sha.clone());
@@ -753,6 +778,26 @@ fn put_cockpit(world: &mut World, pr: &PrRef, now: i64, state: DemoCockpit) {
                         .collect(),
                 });
             }
+        }
+        DemoCockpit::Load => {
+            model.select(ItemRef {
+                kind: ItemKind::Load,
+                id: "oauth-token".into(),
+            });
+            model.on_main = true;
+            let mut main = fixture::demo_system(
+                now,
+                if scene == Scene::CockpitLoad {
+                    DemoSystem::Running
+                } else {
+                    DemoSystem::Idle
+                },
+            );
+            main.side = clusia_core::cockpit::RunSide::Main;
+            let head = model.view.as_ref().map(|v| v.head.clone());
+            model.main_asked = true;
+            model.main_asked_head = head;
+            model.main_system = Some(main);
         }
         DemoCockpit::Approve => {
             model.select(scenario("token-endpoint-is-down"));
@@ -1104,6 +1149,8 @@ pub fn stage(world: &mut World, scene: Scene) {
         | Scene::CockpitBench
         | Scene::CockpitApprove
         | Scene::CockpitMain
+        | Scene::CockpitLoad
+        | Scene::CockpitLoadMain
         | Scene::SystemIdle
         | Scene::SystemRunning
         | Scene::SystemUnhealthy
@@ -1156,7 +1203,7 @@ pub fn stage(world: &mut World, scene: Scene) {
             put_functions(world, &pr, now, state);
         }
         if let Some(state) = cockpit_state(scene) {
-            put_cockpit(world, &pr, now, state);
+            put_cockpit(world, &pr, now, state, scene);
         }
         if let Some(state) = system_state(scene) {
             put_system(world, &pr, now, state);
@@ -1528,6 +1575,8 @@ mod tests {
                 | Scene::CockpitBench
                 | Scene::CockpitApprove
                 | Scene::CockpitMain
+                | Scene::CockpitLoad
+                | Scene::CockpitLoadMain
                 | Scene::SystemIdle
                 | Scene::SystemRunning
                 | Scene::SystemUnhealthy
@@ -1826,7 +1875,7 @@ mod tests {
         }
     }
 
-    const TESTS_SCENES: [Scene; 24] = [
+    const TESTS_SCENES: [Scene; 26] = [
         Scene::TestsEmpty,
         Scene::TestsGenerating,
         Scene::TestsAuto,
@@ -1847,6 +1896,8 @@ mod tests {
         Scene::CockpitBench,
         Scene::CockpitApprove,
         Scene::CockpitMain,
+        Scene::CockpitLoad,
+        Scene::CockpitLoadMain,
         Scene::SystemIdle,
         Scene::SystemRunning,
         Scene::SystemUnhealthy,
@@ -2144,7 +2195,7 @@ mod tests {
                 "QA cockpit",
                 "SCENARIOS · 0",
                 "BENCHMARKS · ON DEMAND · 0",
-                "LOAD · COMES LATER",
+                "LOAD · ON DEMAND · 0",
                 "No scenarios yet. Ask Claude Code to write them from the diff.",
                 "Check this change end to end",
                 "Write scenarios with Claude Code",
