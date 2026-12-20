@@ -93,8 +93,16 @@ all = { level = "deny", priority = -1 }
 [patch.crates-io]
 bevy_ui = { path = "vendor/bevy_ui" }
 
+# Debug builds keep line tables only: panics and backtraces still name the file and line,
+# while every test binary is a fraction of the size of a full-debuginfo one. Dependencies
+# carry no debuginfo at all. With dozens of integration test binaries per worktree this is
+# most of what `target/` weighs.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 # The shipped binaries carry no symbol table (-54 MB), so crash reports and panic backtraces
 # show bare addresses. The function names and line numbers go to a `.dSYM` that the release
