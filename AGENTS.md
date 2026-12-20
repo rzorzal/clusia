@@ -2,9 +2,11 @@
 
 ## Disk: builds are heavy, clean up after yourself
 
-One worktree's `target/` reaches 40–140 GB. The workspace has more than 70 integration test
-binaries (46 in `clusiad`), and each one links the daemon and its dependencies. Bevy makes the
-app's binaries several hundred MB each. Ten worktrees once filled a 1 TB disk.
+One worktree's `target/` reaches 40–140 GB. Each file directly under a crate's `tests/` builds
+its own binary that links the crate and all its dependencies, so `clusiad` and `clusia` keep
+their integration tests in one binary, `tests/it/main.rs`. Add a test file there as a module
+(`mod <file>;`), never as a new file directly in `tests/`. Bevy makes the app's binaries several
+hundred MB each. Ten worktrees once filled a 1 TB disk.
 
 ### Before you build
 - Check free space with `df -h /System/Volumes/Data`. Under **50 GB** free, don't start a build:
@@ -51,8 +53,10 @@ In the main checkout, run `cargo clean` when the work ends, unless the user asks
 Build only the crate you are changing while you work. Run the full gate once, before each commit.
 - `cargo check -p <crate>` to see if it compiles. `cargo clippy -p <crate> --all-targets -- -D warnings` for lints.
 - `cargo test -p <crate> --lib <name_filter>` for unit tests.
-- `cargo test -p <crate> --test <file> <name_filter>` for one integration test file. Each file
-  under `tests/` is its own binary, so name the one you need.
+- `cargo test -p clusiad --test it <module>::` for one module of the integration tests (the same
+  for `clusia`); add a name to narrow it, as in `--test it notifications::restart`. Every test in
+  `it` shares one process: a test never changes the environment or the working directory, and
+  passes such values to what it starts instead. In the other crates, `--test <file>`.
 - Changes to docs, scripts or markdown only: skip the Rust build. For a script, `bash -n` is enough.
 - `cargo build --release` only in `install-preview`, to install. Never as a check.
 - Read compiler errors from the top. Fix the first one, then build again.
