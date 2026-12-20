@@ -27,7 +27,8 @@ pub enum Command {
     Config(ConfigCommand),
     /// List pull requests: assigned to me and mine (both unless filtered).
     Prs {
-        /// Only pull requests where my review is requested.
+        /// Only pull requests where my review is requested (newest request first, drafts
+        /// last), then those I reviewed or my team handed to a teammate.
         #[arg(long, conflicts_with = "mine")]
         assigned: bool,
         /// Only pull requests I authored.

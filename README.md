@@ -92,7 +92,7 @@ Commands that talk to the daemon start it when it is not running; `daemon status
 | Command | What it does |
 |---|---|
 | `clusia auth status` / `login` / `logout` | Show which token is used, store one in the Keychain (read from stdin), or remove it |
-| `clusia prs [--assigned] [--mine]` | List pull requests where your review is requested and the ones you opened |
+| `clusia prs [--assigned] [--mine]` | List pull requests where your review is requested (newest request first, drafts last), the ones you reviewed or your team handed to a teammate, and the ones you opened |
 | `clusia open owner/repo#123` | Refresh, prepare the worktree and show what is new (a pull request URL works too) |
 | `clusia open --branch feature/login [--base main] [path]` | Review a branch of a repository on this Mac as if it were a pull request (the current directory when no path is given; the base defaults to the repository's default branch). It prints a ref such as `_local/widgets#1000000001` that the other commands take. Nothing about it is sent to GitHub and it is never published; see [`docs/local-review.md`](docs/local-review.md). In the app, type a repository path into the `+` palette (`~/Repos/widgets`): it lists the branches, the current one and those checked out in a worktree first, and more typing filters them |
 | `clusia branches [path]` | List the local branches of a repository to pick one for `clusia open --branch`: the current one (`*`), then those checked out in a worktree (with where), then the rest by last commit, each with its age, how far it is from the default branch and its last subject. `--json` for scripts |

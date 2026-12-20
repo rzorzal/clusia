@@ -16,6 +16,7 @@ clusia-core.workspace = true
 clusia-protocol.workspace = true
 clusia-harness.workspace = true
 clusia-calls.workspace = true
+clusia-view.workspace = true
 clap.workspace = true
 tokio.workspace = true
 serde.workspace = true

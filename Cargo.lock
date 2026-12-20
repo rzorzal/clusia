@@ -1812,6 +1812,7 @@ dependencies = [
  "clusia-harness",
  "clusia-protocol",
  "clusia-store",
+ "clusia-view",
  "libc",
  "plist",
  "serde",

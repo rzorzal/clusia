@@ -6878,3 +6878,222 @@ mod system_against_a_scripted_daemon {
         assert_eq!(done.code, Some(2), "{}", done.err);
     }
 }
+
+/// `clusia prs` against a daemon that answers with fixed lists, in GitHub's search order.
+mod prs_against_a_scripted_daemon {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use clusia_core::{Attention, MyVerdict, PrFilter, PrSummary};
+    use clusia_protocol::{
+        Command as Request, ErrorCode, ProtocolError, Reply, SyncState, SyncStatus,
+    };
+
+    use super::check_against_a_scripted_daemon::{
+        daemon_result, ended_within, stderr_of, stdout_of,
+    };
+
+    fn pr(
+        slug: &str,
+        title: &str,
+        draft: bool,
+        requested: &str,
+        attention: Attention,
+    ) -> PrSummary {
+        let (repo, number) = slug.split_once('#').unwrap();
+        PrSummary {
+            pr: slug.parse().unwrap(),
+            title: title.into(),
+            author: "hubot".into(),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            draft,
+            updated_at: "2026-12-01T09:00:00Z".into(),
+            comments: 0,
+            requested_at: Some(requested.into()),
+            attention,
+        }
+    }
+
+    /// GitHub's order: an old request, a newer draft, then the newest request.
+    fn assigned() -> Vec<PrSummary> {
+        vec![
+            pr(
+                "acme/widgets#7",
+                "Retry flaky uploads",
+                false,
+                "2026-12-01T10:00:00Z",
+                Attention::Requested,
+            ),
+            pr(
+                "acme/widgets#9",
+                "Draft: new widget API",
+                true,
+                "2026-12-15T10:00:00Z",
+                Attention::Requested,
+            ),
+            pr(
+                "octo/mona#12",
+                "Fix login redirect",
+                false,
+                "2026-12-10T10:00:00Z",
+                Attention::Requested,
+            ),
+        ]
+    }
+
+    /// A review of mine with commits since, then a team hand-off.
+    fn related() -> Vec<PrSummary> {
+        vec![
+            pr(
+                "octo/mona#4",
+                "Cache avatars",
+                false,
+                "2026-12-12T10:00:00Z",
+                Attention::Reviewed {
+                    verdict: MyVerdict::Approved,
+                    new_commits: true,
+                },
+            ),
+            pr(
+                "acme/widgets#5",
+                "Bump the parser",
+                false,
+                "2026-12-11T10:00:00Z",
+                Attention::Team {
+                    slug: "core".into(),
+                },
+            ),
+        ]
+    }
+
+    /// Serves the lists; with `old`, the related list is refused like a daemon that predates it.
+    fn serve(home: &Path, old: bool) -> tokio::runtime::Runtime {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        daemon_result(
+            &rt,
+            &clusia_core::Paths::new(home).socket(),
+            move |cmd, _| {
+                Some(match cmd {
+                    Request::ListPrs { filter } => match filter {
+                        PrFilter::Assigned => Ok(Reply::Prs(assigned())),
+                        PrFilter::Related if old => Err(ProtocolError::new(
+                            ErrorCode::BadRequest,
+                            "unknown variant `related`",
+                        )),
+                        PrFilter::Related => Ok(Reply::Prs(related())),
+                        PrFilter::Mine => Ok(Reply::Prs(Vec::new())),
+                    },
+                    Request::GetSyncStatus => Ok(Reply::Sync(SyncStatus {
+                        state: SyncState::Online,
+                        last_sync_unix: Some(1),
+                        next_sync_unix: Some(61),
+                        message: None,
+                        paused: false,
+                    })),
+                    _ => Ok(Reply::Ack),
+                })
+            },
+        );
+        rt
+    }
+
+    /// Runs `clusia args` against the scripted daemon; returns (exit code, stdout, stderr).
+    fn run(home: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_clusia"))
+            .arg("--home")
+            .arg(home)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (out, err) = (stdout_of(&mut child), stderr_of(&mut child));
+        (ended_within(&mut child, Duration::from_secs(10)), out, err)
+    }
+
+    fn position(out: &str, slug: &str) -> usize {
+        out.find(slug)
+            .unwrap_or_else(|| panic!("{slug} missing: {out}"))
+    }
+
+    #[test]
+    fn assigned_puts_the_newest_request_first_and_drafts_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let _rt = serve(dir.path(), false);
+        for args in [&["prs"][..], &["prs", "--assigned"]] {
+            let (code, out, err) = run(dir.path(), args);
+            assert_eq!(code, Some(0), "{err}");
+            assert!(out.contains("Assigned to me (3)"), "{out}");
+            let order =
+                ["octo/mona#12", "acme/widgets#7", "acme/widgets#9"].map(|s| position(&out, s));
+            assert!(order.is_sorted(), "{out}");
+            assert!(
+                out.contains("acme/widgets#9  Draft: new widget API  @hubot [draft]"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_follow_ups_come_after_the_requests_with_why_they_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let _rt = serve(dir.path(), false);
+        let (code, out, err) = run(dir.path(), &["prs", "--assigned"]);
+        assert_eq!(code, Some(0), "{err}");
+        let heading = position(&out, "Reviewed by you / handed to your team (2)");
+        assert!(position(&out, "acme/widgets#9") < heading, "{out}");
+        assert!(
+            out.contains("acme/widgets#5  Bump the parser  @hubot · team · core"),
+            "{out}"
+        );
+        assert!(
+            out.contains("octo/mona#4  Cache avatars  @hubot · you approved · new commits"),
+            "{out}"
+        );
+        assert!(
+            position(&out, "acme/widgets#5") < position(&out, "octo/mona#4"),
+            "hand-offs before my reviews: {out}"
+        );
+        let (_, mine, _) = run(dir.path(), &["prs", "--mine"]);
+        assert!(!mine.contains("Reviewed by you"), "{mine}");
+    }
+
+    #[test]
+    fn json_keeps_its_keys_and_adds_the_related_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let _rt = serve(dir.path(), false);
+        let (code, out, err) = run(dir.path(), &["--json", "prs"]);
+        assert_eq!(code, Some(0), "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let slugs = |key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["pr"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            slugs("assigned"),
+            ["octo/mona#12", "acme/widgets#7", "acme/widgets#9"]
+        );
+        assert_eq!(slugs("related"), ["acme/widgets#5", "octo/mona#4"]);
+        assert_eq!(v["related"][1]["attention"]["verdict"], "approved");
+        assert_eq!(v["related"][1]["attention"]["new_commits"], true);
+        assert!(v["mine"].as_array().unwrap().is_empty());
+        assert_eq!(v["sync"]["state"], "online");
+    }
+
+    #[test]
+    fn a_daemon_without_the_related_list_still_lists_the_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let _rt = serve(dir.path(), true);
+        let (code, out, err) = run(dir.path(), &["prs"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(out.contains("Assigned to me (3)"), "{out}");
+        assert!(!out.contains("Reviewed by you"), "{out}");
+        let (_, json, _) = run(dir.path(), &["--json", "prs", "--assigned"]);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["related"], serde_json::json!([]));
+    }
+}
