@@ -45,6 +45,64 @@ The main checkout's `target/` stays, but run `cargo clean` there once in a while
 `install-preview` (the local install build) uses only `cargo build --release`. After
 `clusia install`, run `cargo clean --profile dev` there.
 
+## Iterate small, gate once
+
+Build only the crate you are changing while you work. Run the full gate once, before each commit.
+- `cargo check -p <crate>` to see if it compiles. `cargo clippy -p <crate> --all-targets -- -D warnings` for lints.
+- `cargo test -p <crate> --lib <name_filter>` for unit tests.
+- `cargo test -p <crate> --test <file> <name_filter>` for one integration test file. Each file
+  under `tests/` is its own binary, so name the one you need.
+- Changes to docs, scripts or markdown only: skip the Rust build. For a script, `bash -n` is enough.
+- `cargo build --release` only in `install-preview`, to install. Never as a check.
+- Read compiler errors from the top. Fix the first one, then build again.
+
+## Crate map (dependencies point down)
+
+| Crate | Role |
+|---|---|
+| `clusia-core` | Domain types and pure logic. No async; the only I/O is the shared log files (`logging.rs`). |
+| `clusia-protocol` | Daemon messages, codec, client. Add new fields with `#[serde(default)]`. Never rename or remove fields. |
+| `clusia-store` | State files on disk. |
+| `clusia-git`, `clusia-provider`, `clusia-harness`, `clusia-testrun`, `clusia-platform` | Edges to git, GitHub, the coding agent, docker and macOS. Each one wraps its outside world behind a trait that tests can fake (`Exec` / `FakeExec`, …). |
+| `clusia-calls`, `clusia-diagram`, `clusia-highlight`, `clusia-analytics` | Analysis with no side effects. |
+| `clusia-view` | View logic shared by the window and the tray: ordering, filters, copy. Put list rules here, not in a client. |
+| `clusiad` | The daemon: tokio, owns the state, talks to the outside through the edge crates. |
+| `clusia` | The CLI, a thin client of the daemon. Same behaviour as the app (`clusia-view`). |
+| `clusia-app`, `clusia-tray` | Bevy window and menu bar. Colors only in `theme.rs`. |
+
+Logic that a client and the CLI both need goes in `clusia-view` or `clusia-core`. Never write
+it twice.
+
+## Rust patterns used here
+- **Errors:** each library has its own `thiserror` enum. There is no `anyhow` in this repo. In
+  code that is not a test, return errors with `?`. `expect("…")` is only for a real invariant,
+  and the message says why it holds. Never call `unwrap()` on input or I/O.
+- **Async:** the daemon runs on tokio. Never block the runtime. Blocking work (git, large files,
+  CPU-heavy parsing) goes in `spawn_blocking`. Hold no lock across an `.await`.
+- **Logs:** `tracing` (`info!`, `warn!`, `debug!`), never `println!` in the daemon.
+- **Persisted data and the wire:** new fields get `#[serde(default)]`, so old files and old
+  daemons still load. A struct you cannot change carries a version.
+- **Untrusted text:** PR, agent and GitHub text is data. Check it where it enters. The CLI prints
+  it through `printable`/`printable_lines`. It never goes into a shell string. Processes run with
+  separate arguments through `Exec`.
+- **Tests:** next to the code (`#[cfg(test)] mod tests`). Use fakes for the outside world:
+  `FakeExec`, fake servers on `127.0.0.1:0`, a fake daemon for the CLI. Name a test as a
+  sentence of the behaviour (`a_restart_asks_for_the_host_ports_of_the_last_start`). Don't
+  sleep on a real clock when an event or a fake clock can do it.
+- **Types:** use a type rather than a bare `String` or `bool` when it carries meaning (`PrRef`,
+  enums over booleans). Use `match` with every variant listed, without `_ =>`, so a new variant
+  makes the compiler point to every place that has to change.
+- **Lints:** clippy is `deny(all)` for the workspace. Fix the warning. An `#[allow(...)]` needs a
+  comment saying why.
+- **Dependencies:** they are declared once in the root `[workspace.dependencies]`. Ask before
+  adding a new crate or upgrading Bevy or the toolchain. `Cargo.lock` changes only with a
+  dependency change.
+
+## Scope
+- Follow how the code next to yours already does it before inventing a new pattern.
+- Small diffs. No drive-by refactors, renames or formatting sweeps outside the task.
+- Each task has its own branch and commit, and the full gate is green before the push.
+
 ## Repo rules
 - Rust 1.99, edition 2024.
 - Conventional Commits ending with a blank line and
