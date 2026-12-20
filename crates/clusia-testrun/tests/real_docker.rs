@@ -443,6 +443,7 @@ async fn a_real_system_publishes_on_loopback_and_cannot_reach_out() {
         start: SYSTEM_START.into(),
         env: vec![],
         ports: vec![80],
+        host_ports: Default::default(),
         network,
         cpus: None,
         memory_mb: None,

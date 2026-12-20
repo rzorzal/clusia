@@ -459,6 +459,7 @@ async fn a_daemon_restart_leaves_no_system_and_says_so() {
                 at: 1_762_300_000,
                 keep: true,
             }),
+            ..SystemRecord::default()
         },
         ..TestsRecord::default()
     };

@@ -80,6 +80,30 @@ pub(super) fn system_base(n: u64) -> String {
     system_names(&repo_slug("acme", "widgets"), n, RunSide::Pr, None).base
 }
 
+/// `n` distinct ports free on loopback a moment ago.
+pub(super) fn free_ports(n: usize) -> Vec<u16> {
+    let held: Vec<std::net::TcpListener> = (0..n)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    held.iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect()
+}
+
+/// The `-p` values of each `docker create` of `forwarder`, in order.
+pub(super) fn published(lab: &Lab, forwarder: &str) -> Vec<Vec<String>> {
+    docker_calls(lab, "create")
+        .into_iter()
+        .filter(|a| a.get(2).is_some_and(|name| name == forwarder))
+        .map(|a| {
+            a.windows(2)
+                .filter(|w| w[0] == "-p")
+                .map(|w| w[1].clone())
+                .collect()
+        })
+        .collect()
+}
+
 /// The review's stack network.
 pub(super) fn stack_net(n: u64) -> String {
     clusia_testrun::compose::internal_network(&compose_project(&repo_slug("acme", "widgets"), n))

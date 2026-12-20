@@ -385,6 +385,9 @@ pub struct SystemRecord {
     /// Whether the reviewer allowed the system outbound network for this review.
     pub network: bool,
     pub live: Option<SystemLive>,
+    /// The host port each container port got at the last start, asked for again on the next
+    /// one so the reviewer's URLs survive a restart.
+    pub ports: BTreeMap<u16, u16>,
 }
 
 /// What the HTTP client sends for an endpoint: the same parts `curl_command` writes.
@@ -1997,5 +2000,14 @@ mod tests {
         );
         let record: SystemRecord = serde_json::from_str("{}").unwrap();
         assert_eq!(record, SystemRecord::default());
+        let old: SystemRecord = serde_json::from_str(r#"{"network":true,"live":null}"#).unwrap();
+        assert!(old.network && old.ports.is_empty());
+        let kept = SystemRecord {
+            ports: BTreeMap::from([(8080, 49153)]),
+            ..SystemRecord::default()
+        };
+        let again: SystemRecord =
+            serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        assert_eq!(again, kept);
     }
 }

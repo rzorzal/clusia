@@ -87,6 +87,8 @@ pub struct SystemJob {
     pub start: String,
     pub env: Vec<(String, String)>,
     pub ports: Vec<u16>,
+    /// The host port asked for a container port; a port not listed gets one the engine picks.
+    pub host_ports: BTreeMap<u16, u16>,
     /// Whether the system may reach out.
     pub network: bool,
     pub cpus: Option<u32>,
@@ -131,7 +133,8 @@ pub fn system_create_args(job: &SystemJob, mounts: &RunMounts) -> Vec<String> {
 }
 
 /// `docker create` for the forwarder: read-only, no capabilities, and the only thing that
-/// publishes a port, each on `127.0.0.1` with a host port the engine picks.
+/// publishes a port, each on `127.0.0.1` with the host port `host_ports` asks for, or one
+/// the engine picks.
 pub fn forwarder_create_args(job: &SystemJob) -> Vec<String> {
     let mut args: Vec<String> = [
         "create",
@@ -157,7 +160,12 @@ pub fn forwarder_create_args(job: &SystemJob) -> Vec<String> {
     .to_vec();
     args.extend(system_labels(&job.labels).args());
     for port in &job.ports {
-        args.extend(["-p".to_string(), format!("127.0.0.1::{port}")]);
+        let host = job
+            .host_ports
+            .get(port)
+            .map(u16::to_string)
+            .unwrap_or_default();
+        args.extend(["-p".to_string(), format!("127.0.0.1:{host}:{port}")]);
     }
     args.extend(
         [
@@ -317,6 +325,31 @@ pub fn forwarder_steps(job: &SystemJob) -> Vec<Vec<String>> {
             .to_vec(),
         vec!["start".into(), names.forwarder.clone()],
     ]
+}
+
+/// Whether a program could listen on `127.0.0.1:port` now.
+pub fn free_on_loopback(port: u16) -> bool {
+    port != 0 && std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+/// The remembered host ports still worth asking for: those of a port the system still
+/// publishes, each free on loopback right now. Two container ports never ask for one host
+/// port.
+pub fn host_ports_to_ask(
+    remembered: &BTreeMap<u16, u16>,
+    ports: &[u16],
+    free: impl Fn(u16) -> bool,
+) -> BTreeMap<u16, u16> {
+    let mut asked = BTreeMap::new();
+    for port in ports {
+        let Some(&host) = remembered.get(port) else {
+            continue;
+        };
+        if !asked.values().any(|h| *h == host) && free(host) {
+            asked.insert(*port, host);
+        }
+    }
+    asked
 }
 
 /// `docker port` of the forwarder.
@@ -700,6 +733,7 @@ mod tests {
                 ),
             ],
             ports: ports.to_vec(),
+            host_ports: BTreeMap::new(),
             network,
             cpus: Some(2),
             memory_mb: Some(2048),
@@ -894,6 +928,41 @@ mod tests {
             forward_script("clusia-system-acme-widgets-1a2b3c-7", &[8080, 9090])
         );
         assert!(values(&args, "--label").contains(&"io.clusia.kind=system".to_string()));
+    }
+
+    #[test]
+    fn a_remembered_host_port_is_asked_for_on_loopback() {
+        let mut job = job(names(false), &[8080, 9090], false);
+        job.host_ports = BTreeMap::from([(8080, 49153)]);
+        let args = forwarder_create_args(&job);
+        assert_eq!(
+            values(&args, "-p"),
+            ["127.0.0.1:49153:8080", "127.0.0.1::9090"]
+        );
+    }
+
+    #[test]
+    fn only_free_remembered_ports_of_published_ports_are_asked_for() {
+        let remembered = BTreeMap::from([(8080, 49153), (9090, 49154), (7070, 49155)]);
+        let all_free = host_ports_to_ask(&remembered, &[8080, 9090], |_| true);
+        assert_eq!(all_free, BTreeMap::from([(8080, 49153), (9090, 49154)]));
+        let one_taken = host_ports_to_ask(&remembered, &[8080, 9090], |h| h != 49153);
+        assert_eq!(one_taken, BTreeMap::from([(9090, 49154)]));
+        let twice = BTreeMap::from([(8080, 49153), (9090, 49153)]);
+        assert_eq!(
+            host_ports_to_ask(&twice, &[8080, 9090], |_| true),
+            BTreeMap::from([(8080, 49153)])
+        );
+        assert!(host_ports_to_ask(&BTreeMap::new(), &[8080], |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_port_held_on_loopback_is_not_free() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!free_on_loopback(port));
+        assert!(!free_on_loopback(0));
+        drop(held);
     }
 
     #[test]
