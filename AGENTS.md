@@ -37,11 +37,12 @@ Pushing the branch finishes the work. Then, in this order:
 3. Whoever merges into `main` removes the worktrees of every branch it merged, in the same step
    as the push.
 
-Keep a worktree only while its branch has unpushed or unmerged work. Run `git worktree list`
+Never remove a worktree that has uncommitted changes or unpushed commits. Report it to the
+user instead. Keep a worktree only while its branch has unpushed or unmerged work. Run `git worktree list`
 to see what is left. Every entry under `.claude/worktrees/` whose branch is already in
 `origin/main` should be gone.
 
-The main checkout's `target/` stays, but run `cargo clean` there once in a while.
+In the main checkout, run `cargo clean` when the work ends, unless the user asks to keep the build.
 `install-preview` (the local install build) uses only `cargo build --release`. After
 `clusia install`, run `cargo clean --profile dev` there.
 
@@ -55,6 +56,11 @@ Build only the crate you are changing while you work. Run the full gate once, be
 - Changes to docs, scripts or markdown only: skip the Rust build. For a script, `bash -n` is enough.
 - `cargo build --release` only in `install-preview`, to install. Never as a check.
 - Read compiler errors from the top. Fix the first one, then build again.
+- `cargo nextest run -p <crate>` (installed) runs test binaries in parallel. The gate stays
+  `cargo test --workspace`, which also runs doctests.
+- To wait for a background run, wait on its pid (`while kill -0 <pid>; do sleep 10; done`).
+  Never use `pgrep -f "<text>"` with text that is also in your own command line: it finds
+  itself and loops forever.
 
 ## Crate map (dependencies point down)
 
