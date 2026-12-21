@@ -8,7 +8,7 @@
 # and, only when you say yes, the discard of the review. It changes no setting and publishes
 # nothing to GitHub.
 #
-#   scripts/sp4-m3b-check.sh [rzorzal/blog#37]    run the check (asks first)
+#   scripts/sp4-m3b-check.sh [rzorzal/clusia-sample-node#1]    run the check (asks first)
 #   scripts/sp4-m3b-check.sh --list               print the steps and exit
 #
 # Needs Clúsia installed (clusia and clusia-app on the PATH, or CLUSIA_APP set to the window's
@@ -161,7 +161,7 @@ if [ "$LIST" = 1 ]; then
   printf '%s\n' "${STEPS[@]}"
   exit 0
 fi
-[ -n "$PR" ] || PR="rzorzal/blog#37"
+[ -n "$PR" ] || PR="rzorzal/clusia-sample-node#1"
 if ! [[ "$PR" =~ ^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
   usage
   exit 2
