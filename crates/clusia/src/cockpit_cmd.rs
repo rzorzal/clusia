@@ -820,7 +820,7 @@ pub(crate) async fn ensure_main(
             eprintln!("{line}");
         }
         if let Some(system) = &plan.system {
-            for line in system_plan_lines(system) {
+            for line in system_plan_lines(system, RunSide::Main) {
                 eprintln!("{line}");
             }
         }

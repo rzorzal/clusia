@@ -198,7 +198,9 @@ pub(crate) fn plan_lines(plan: &SetupPlan) -> Vec<String> {
     if let Some(blocked) = &plan.blocked {
         lines.push(format!("Blocked: {}", line_of(blocked)));
     }
-    lines.push("Setup plan:".into());
+    if !plan.steps.is_empty() {
+        lines.push("Setup plan:".into());
+    }
     for step in &plan.steps {
         let mark = match step.state {
             StepState::Missing => "todo",
@@ -1609,6 +1611,16 @@ mod tests {
         assert_eq!(
             plan_lines(&hostile)[0],
             "Blocked: Colima can't see /x\\u{1b}[2J\\u{202e}"
+        );
+        let no_steps = SetupPlan {
+            steps: Vec::new(),
+            blocked: None,
+            ..hostile
+        };
+        assert_eq!(
+            plan_lines(&no_steps)[0],
+            "Test commands (they ran nothing yet):",
+            "no empty setup header"
         );
     }
 
