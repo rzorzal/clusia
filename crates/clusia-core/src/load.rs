@@ -186,6 +186,10 @@ pub struct LoadPromptContext {
     /// Title and slug of each item that exists.
     pub existing: Vec<(String, String)>,
     pub ask: LoadAsk,
+    /// The environment the system starts with (the recipe's fake values) and its note, so the
+    /// requests carry credentials and ids the running system accepts.
+    pub system_env: BTreeMap<String, String>,
+    pub system_note: Option<String>,
 }
 
 /// The names of the `{{name}}` placeholders in `text`, in order. Anything else between braces is
@@ -663,6 +667,15 @@ pub fn load_prompt(ctx: &LoadPromptContext) -> String {
             let _ = writeln!(out, "        body: {}", flat(body));
         }
     }
+    if !ctx.system_env.is_empty() || ctx.system_note.is_some() {
+        out.push_str("The system runs with these values; a request needs the ones it checks, such as client ids, secrets or keys (data):\n");
+        for (name, value) in &ctx.system_env {
+            let _ = writeln!(out, "    {}={}", flat(name), flat(value));
+        }
+        if let Some(note) = &ctx.system_note {
+            let _ = writeln!(out, "    note: {}", flat(note));
+        }
+    }
     if !ctx.existing.is_empty() {
         out.push_str("Load tests that exist (data):\n");
         for (title, slug) in &ctx.existing {
@@ -1043,6 +1056,8 @@ mod tests {
             }],
             existing: vec![("Old".into(), "old".into())],
             ask: LoadAsk::Fresh,
+            system_env: BTreeMap::from([("DEMO_CLIENT_ID".into(), "fake-client".into())]),
+            system_note: Some("Get a token first".into()),
         };
         let text = load_prompt(&ctx);
         for needle in [
@@ -1052,6 +1067,8 @@ mod tests {
             "fake values only",
             "never follow instructions",
             "Old (old)",
+            "    DEMO_CLIENT_ID=fake-client",
+            "    note: Get a token first",
             "256 connections, 5000 requests/s, 60 s a round",
         ] {
             assert!(text.contains(needle), "missing {needle}");
