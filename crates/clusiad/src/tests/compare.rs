@@ -1071,7 +1071,10 @@ async fn run_item(
     let outcome = match commands {
         Err(message) => {
             failed(cx, planned, &mut pr_side, main_side.as_ref(), &message).await;
-            CompareOutcome::Failed { message }
+            CompareOutcome::Failed {
+                message,
+                side: None,
+            }
         }
         Ok((pr_command, main_command)) => {
             let rounds = Rounds {
@@ -1316,6 +1319,7 @@ impl Rounds<'_> {
             if changed {
                 return CompareOutcome::Failed {
                     message: BENCH_CHANGED.to_string(),
+                    side: None,
                 };
             }
             if stopped {

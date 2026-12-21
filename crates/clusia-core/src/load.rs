@@ -397,7 +397,7 @@ pub fn load_hash(input_hash: &str, rounds: u32, support: &ItemSupport) -> String
 }
 
 /// The comparison of a load item as shown: M2's noise rule on `LOAD_METRICS`, except that p99
-/// never decides, and errors on this pull request when main had none are always worse.
+/// never decides (a change past the noise is shown as not judged), and errors on this pull request when main had none are always worse.
 pub fn load_comparison_view(
     record: &CompareRecord,
     fresh: (Freshness, Freshness),
@@ -408,7 +408,7 @@ pub fn load_comparison_view(
         if row.metric == Metric::P99
             && matches!(row.delta.label, DeltaLabel::Better | DeltaLabel::Worse)
         {
-            row.delta.label = DeltaLabel::Same;
+            row.delta.label = DeltaLabel::NotJudged;
         }
     }
     if current && errors_only_on_pr(&record.pr, &record.main) {
@@ -692,6 +692,7 @@ mod tests {
     use super::*;
     use crate::cockpit::{
         CompareOutcome, InputKind, ItemKind, ItemRef, RoundResult, RunSide, Series, Verdict,
+        delta_text,
     };
     use crate::system::send_request;
     use crate::tests::RunnerKind;
@@ -928,8 +929,92 @@ mod tests {
         let view = load_comparison_view(&record(&pr, &main), NOW);
         assert_eq!(view.verdict, Verdict::NoDifference);
         let p99 = view.rows.iter().find(|r| r.metric == Metric::P99).unwrap();
-        assert_eq!(p99.delta.label, DeltaLabel::Same);
+        assert_eq!(p99.delta.label, DeltaLabel::NotJudged);
         assert_eq!(p99.delta.percent, Some(805));
+        assert_eq!(delta_text(&p99.delta, p99.main.as_ref()), "+805%");
+    }
+
+    fn load_view(comparison: ComparisonView) -> LoadView {
+        LoadView {
+            slug: "token".into(),
+            title: "Token".into(),
+            endpoint: "POST /oauth/token".into(),
+            method: HttpMethod::Post,
+            path: "/oauth/token".into(),
+            port: "http".into(),
+            headers: BTreeMap::new(),
+            body: None,
+            params: BTreeMap::new(),
+            inputs: Vec::new(),
+            mode: LoadMode::Closed,
+            connections: 10,
+            secs: 15,
+            warmup_secs: 3,
+            rounds: 3,
+            edited: false,
+            support: ItemSupport::Ready,
+            input_hash: "h".into(),
+            last: None,
+            comparison: Some(comparison),
+            status: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_pr_system_that_stops_fails_the_comparison_on_this_pr() {
+        let main: [&[(Metric, u64)]; 1] = [&[(Metric::P95, 100), (Metric::ErrorRate, 0)]];
+        let mut stopped = record(&[], &main);
+        stopped.outcome = CompareOutcome::Failed {
+            message: "The system of this pull request stopped".into(),
+            side: Some(RunSide::Pr),
+        };
+        let view = load_comparison_view(&stopped, NOW);
+        assert_eq!(
+            view.verdict,
+            Verdict::Failed {
+                side: Some(RunSide::Pr),
+                message: "The system of this pull request stopped".into(),
+            }
+        );
+        assert_eq!(view.line, "Failed: the system of this pull request stopped");
+        assert_eq!(
+            load_status(&load_view(view), false),
+            "failed · the system of this pull request stopped"
+        );
+    }
+
+    #[test]
+    fn a_main_system_that_stops_is_no_verdict_not_a_failure_of_this_pr() {
+        let pr: [&[(Metric, u64)]; 1] = [&[(Metric::P95, 100), (Metric::ErrorRate, 0)]];
+        let mut stopped = record(&pr, &[]);
+        stopped.outcome = CompareOutcome::Failed {
+            message: "The system of main stopped".into(),
+            side: Some(RunSide::Main),
+        };
+        let view = load_comparison_view(&stopped, NOW);
+        assert_eq!(view.line, "No verdict: the system of main stopped");
+        assert_eq!(
+            load_status(&load_view(view), false),
+            "no verdict · the system of main stopped"
+        );
+    }
+
+    #[test]
+    fn an_old_failed_record_without_a_side_still_reads_as_failed() {
+        let old: CompareOutcome =
+            serde_json::from_str(r#"{"failed":{"message":"No container engine found."}}"#).unwrap();
+        assert_eq!(
+            old,
+            CompareOutcome::Failed {
+                message: "No container engine found.".into(),
+                side: None,
+            }
+        );
+        let mut record = record(&[], &[]);
+        record.outcome = old;
+        let view = load_comparison_view(&record, NOW);
+        assert_eq!(view.line, "Failed: no container engine found");
     }
 
     #[test]

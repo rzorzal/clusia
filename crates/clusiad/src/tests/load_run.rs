@@ -280,7 +280,7 @@ async fn run(
     let mut records: Vec<SideRecord> = job.sides.iter().map(record).collect();
     let outcome = rounds(&mut cx, &mut records).await;
     let compare = records.len() > 1;
-    if !compare && let CompareOutcome::Failed { message } = &outcome {
+    if !compare && let CompareOutcome::Failed { message, .. } = &outcome {
         let round = error_round(&job.item, RunSide::Pr, 1, &records[0].sha, message);
         records[0].rounds.push(round.clone());
         publish_round(&cx, round);
@@ -316,6 +316,7 @@ async fn rounds(cx: &mut Ctx<'_>, records: &mut [SideRecord]) -> CompareOutcome 
         let Some((result, points)) = one_round(cx, side, round).await else {
             return CompareOutcome::Failed {
                 message: stopped_text(side.side).into(),
+                side: Some(side.side),
             };
         };
         if round == 0 {
@@ -345,6 +346,7 @@ async fn rounds(cx: &mut Ctx<'_>, records: &mut [SideRecord]) -> CompareOutcome 
         if !still_running(cx.shared, cx.pr, side.side) {
             return CompareOutcome::Failed {
                 message: stopped_text(side.side).into(),
+                side: Some(side.side),
             };
         }
     }
@@ -425,6 +427,7 @@ async fn fresh_state(
     let Some(docker) = docker_of(shared, side).await else {
         return Err(CompareOutcome::Failed {
             message: "No container engine found.".into(),
+            side: None,
         });
     };
     let cmd = docker.command(["compose", "-p", project, "restart"]);
@@ -436,6 +439,7 @@ async fn fresh_state(
     if !ok {
         return Err(CompareOutcome::Failed {
             message: format!("The services of {} did not restart", side_name(side.side)),
+            side: Some(side.side),
         });
     }
     let Some(health) = &cx.job.health else {
@@ -451,6 +455,7 @@ async fn fresh_state(
         if !still_running(shared, cx.pr, side.side) {
             return Err(CompareOutcome::Failed {
                 message: stopped_text(side.side).into(),
+                side: Some(side.side),
             });
         }
         if healthy(cx, side, health, &docker).await {
@@ -462,6 +467,7 @@ async fn fresh_state(
                     "The system of {} did not answer its health check after its services restarted",
                     side_name(side.side)
                 ),
+                side: Some(side.side),
             });
         }
         tokio::select! {

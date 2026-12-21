@@ -1398,15 +1398,27 @@ async fn run_load(
     {
         done.human.extend(round_failure_lines(r));
     }
+    let failed = load
+        .comparison
+        .as_ref()
+        .filter(|c| on_main && matches!(c.verdict, Verdict::Failed { .. }));
     if on_main && let Some(c) = &load.comparison {
         done.human.extend(comparison_lines(c));
-        if let CompareOutcome::Failed { message } = &c.outcome {
-            done.human.push(format!("  {}", line_of(message)));
-        }
     }
     let code = load_exit_code(load, on_main, &rounds);
     if code != 0 && done.failed.is_none() {
-        done.failed = Some((code, load_exit_message(code).into()));
+        // A failed comparison says why in its verdict line: whose system stopped.
+        let message = failed.map_or_else(
+            || load_exit_message(code).into(),
+            |c| {
+                let line = line_of(&c.line);
+                let mut chars = line.chars();
+                chars.next().map_or(line.clone(), |first| {
+                    first.to_ascii_lowercase().to_string() + chars.as_str()
+                })
+            },
+        );
+        done.failed = Some((code, message));
     }
     done.json.insert("load".into(), json!(load));
     Ok(())
@@ -2469,9 +2481,13 @@ mod tests {
         assert_eq!(
             load_exit_code(
                 &with(
-                    Verdict::NotEnoughRounds,
+                    Verdict::Failed {
+                        side: Some(RunSide::Main),
+                        message: "The system of main stopped".into(),
+                    },
                     CompareOutcome::Failed {
-                        message: "The system of main stopped".into()
+                        message: "The system of main stopped".into(),
+                        side: Some(RunSide::Main),
                     }
                 ),
                 true,

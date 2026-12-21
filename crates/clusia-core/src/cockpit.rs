@@ -383,6 +383,10 @@ pub enum CompareOutcome {
     TimedOut,
     Failed {
         message: String,
+        /// The side whose system failed the run, when one did: this pull request's failure is
+        /// its own, main's is not.
+        #[serde(default)]
+        side: Option<RunSide>,
     },
 }
 
@@ -424,6 +428,8 @@ pub enum DeltaLabel {
     Same,
     NoVerdict,
     NotMeasured,
+    /// A difference shown but never judged: it counts as no difference in the verdict.
+    NotJudged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +471,11 @@ pub enum Verdict {
     Stopped,
     /// The comparison is still under way.
     Running,
+    /// The run failed: on `side`'s system when one stopped or broke, else for `message`.
+    Failed {
+        side: Option<RunSide>,
+        message: String,
+    },
     PassDiffers {
         pr: bool,
         main: bool,
@@ -1274,7 +1285,13 @@ pub fn verdict(
     match outcome {
         CompareOutcome::Stopped => return Verdict::Stopped,
         CompareOutcome::Running => return Verdict::Running,
-        _ => {}
+        CompareOutcome::Failed { message, side } => {
+            return Verdict::Failed {
+                side: *side,
+                message: message.clone(),
+            };
+        }
+        CompareOutcome::Done | CompareOutcome::TimedOut => {}
     }
     if let Some((pr, main)) = pass
         && pr != main
@@ -1387,19 +1404,39 @@ pub fn verdict_line(v: &Verdict) -> String {
         Verdict::NotEnoughRounds => "No verdict: each side needs 3 finished rounds".into(),
         Verdict::Stopped => "Stopped: no verdict".into(),
         Verdict::Running => "Running: no verdict yet".into(),
+        Verdict::Failed {
+            side: Some(RunSide::Main),
+            message,
+        } => format!("No verdict: {}", failure_text(message)),
+        Verdict::Failed {
+            side: Some(RunSide::Pr) | None,
+            message,
+        } => format!("Failed: {}", failure_text(message)),
         Verdict::PassDiffers { pr: false, .. } => "Passes on main, fails on this PR".into(),
         Verdict::PassDiffers { pr: true, .. } => "Fails on main, passes on this PR".into(),
     }
 }
 
-/// The Δ cell: a signed percent for better and worse, `≈` inside the noise, `—` with no
-/// verdict, `new` for a worse number where main's median is 0.
+/// Why a run failed, as the end of a sentence: its first letter lowered and no final period.
+/// Only an ASCII capital is lowered, so a name that starts the message keeps its case otherwise.
+fn failure_text(message: &str) -> String {
+    let text = printable(message);
+    let trimmed = text.trim().trim_end_matches('.');
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(c) => c.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => "the run failed".into(),
+    }
+}
+
+/// The Δ cell: a signed percent for better, worse and a difference that is not judged, `≈`
+/// inside the noise, `—` with no verdict, `new` for a worse number where main's median is 0.
 pub fn delta_text(d: &Delta, main: Option<&SideStat>) -> String {
     match d.label {
         DeltaLabel::Same => "≈".into(),
         DeltaLabel::NoVerdict => "—".into(),
         DeltaLabel::NotMeasured => "not measured".into(),
-        DeltaLabel::Better | DeltaLabel::Worse => match d.percent {
+        DeltaLabel::Better | DeltaLabel::Worse | DeltaLabel::NotJudged => match d.percent {
             Some(p) if p < 0 => format!("\u{2212}{}%", p.unsigned_abs()),
             Some(0) => "0%".into(),
             Some(p) => format!("+{p}%"),
@@ -1493,6 +1530,14 @@ pub(crate) fn short_form(view: &ComparisonView) -> Option<String> {
     };
     match &view.verdict {
         Verdict::Stopped => Some("stopped: no verdict".into()),
+        Verdict::Failed {
+            side: Some(RunSide::Main),
+            message,
+        } => Some(format!("no verdict · {}", failure_text(message))),
+        Verdict::Failed {
+            side: Some(RunSide::Pr) | None,
+            message,
+        } => Some(format!("failed · {}", failure_text(message))),
         Verdict::Worse { metrics } | Verdict::Mixed { worse: metrics, .. } => {
             biggest(metrics).map(|r| row_text(r, "worse than main"))
         }
