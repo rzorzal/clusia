@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Features — Clúsia</title>
-  <meta name="description" content="What Clúsia does: local worktree reviews, rich comments, drafts that follow the code, your own agent, security checks, diagrams and a menu bar tray.">
+  <meta name="description" content="What Clúsia does: runs the PR's tests, system and load against main, local reviews with drafts that follow the code, your own agent, diagrams, a menu bar tray.">
   <link rel="canonical" href="https://rzorzal.github.io/clusia/features.html">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Clúsia">
   <meta property="og:title" content="Features — Clúsia">
-  <meta property="og:description" content="What Clúsia does: local worktree reviews, rich comments, drafts that follow the code, your own agent, security checks, diagrams and a menu bar tray.">
+  <meta property="og:description" content="What Clúsia does: runs the PR's tests, system and load against main, local reviews with drafts that follow the code, your own agent, diagrams, a menu bar tray.">
   <meta property="og:url" content="https://rzorzal.github.io/clusia/features.html">
   <meta property="og:image" content="https://rzorzal.github.io/clusia/assets/site-og.png">
   <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Features — Clúsia">
-  <meta name="twitter:description" content="What Clúsia does: local worktree reviews, rich comments, drafts that follow the code, your own agent, security checks, diagrams and a menu bar tray.">
+  <meta name="twitter:description" content="What Clúsia does: runs the PR's tests, system and load against main, local reviews with drafts that follow the code, your own agent, diagrams, a menu bar tray.">
   <meta name="twitter:image" content="https://rzorzal.github.io/clusia/assets/site-og.png">
   <meta name="twitter:image:alt" content="Clúsia reviewing a pull request: the diff with a comment thread and a draft, on a restinga beach">
   <meta name="theme-color" content="#E9F5EC" media="(prefers-color-scheme: light)">
@@ -84,11 +84,44 @@
 <section class="hero">
   <p class="eyebrow">PR Reviews for Humans</p>
   <h1>Features</h1>
-  <p class="lead">Review pull requests carefully in a local worktree, with your own AI tools at your side. Nothing is sent anywhere you did not choose.</p>
+  <p class="lead">Clúsia runs the change instead of only reading it, in a local worktree, with your own AI agent at your side. Nothing runs before you approve it, and nothing is sent anywhere you did not choose.</p>
   <div class="install"><code data-copy tabindex="0" role="region" aria-label="Install command">curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash</code><button class="copy" aria-label="Copy install command">Copy</button></div>
 </section>
 
 <section class="feature">
+  <div class="feature-text">
+    <h2>Run the pull request's tests, isolated</h2>
+    <p>Your agent writes a recipe; you approve every setup step and command before anything runs. The tests then run in a container with no network, or in Clúsia's own macOS sandbox when there is no container engine: all of them, the ones near the change, or one. Failures come with their output and a comment on the line.</p>
+  </div>
+  <figure class="shot">
+    <img class="shot-light" src="assets/sp4-m1b-tests-auto-light.png" width="1280" height="726" alt="Auto Tests: the environment, the last run, the test list, a failure's detail and GitHub's checks" loading="lazy">
+    <img class="shot-dark" src="assets/sp4-m1b-tests-auto-dark.png" width="1280" height="726" alt="Auto Tests: the environment, the last run, the test list, a failure's detail and GitHub's checks (dark mode)" loading="lazy">
+  </figure>
+</section>
+
+<section class="feature reveal">
+  <div class="feature-text">
+    <h2>Start the system and call it</h2>
+    <p>Start the pull request's own code in a container, with its services beside it, on ports open on 127.0.0.1 only and with no outbound network unless you allow it. The endpoints the change touches are listed with a ready curl and a Send button, next to the logs.</p>
+  </div>
+  <figure class="shot">
+    <img class="shot-light" src="assets/sp4-m3b-system-running-light.png" width="1280" height="800" alt="The System sub-tab with the system running: the ports as 127.0.0.1 links, Stop and Restart, the curl of POST /oauth/token with its result, and the logs" loading="lazy">
+    <img class="shot-dark" src="assets/sp4-m3b-system-running-dark.png" width="1280" height="800" alt="The System sub-tab with the system running: the ports as 127.0.0.1 links, Stop and Restart, the curl of POST /oauth/token with its result, and the logs (dark mode)" loading="lazy">
+  </figure>
+</section>
+
+<section class="feature reveal">
+  <div class="feature-text">
+    <h2>Load this PR against main</h2>
+    <p>The same HTTP load goes to the pull request's system and to main's, in alternating rounds after a warm-up. The QA cockpit compares p50, p95, p99, requests a second, errors, memory and CPU. Better or Worse shows only when the gap is larger than the noise and at least 5%.</p>
+  </div>
+  <figure class="shot">
+    <img class="shot-light" src="assets/sp4-m3d-cockpit-load-light.png" width="2560" height="1600" alt="The QA cockpit on the load test POST /oauth/token: its request and load, memory and CPU during the run, and This PR vs main with p95, errors and memory worse than main" loading="lazy">
+    <img class="shot-dark" src="assets/sp4-m3d-cockpit-load-dark.png" width="2560" height="1600" alt="The QA cockpit on the load test POST /oauth/token: its request and load, memory and CPU during the run, and This PR vs main with p95, errors and memory worse than main (dark mode)" loading="lazy">
+  </figure>
+</section>
+
+<section class="feature reveal">
   <div class="feature-text">
     <h2>Review in a local worktree</h2>
     <p>Open a pull request in a local worktree. Write comments on the diff and keep them as a draft that follows the code when the author pushes again.</p>
@@ -190,11 +223,12 @@
 <section class="feature feature-cli">
   <div class="feature-text">
     <h2>The <code>clusia</code> CLI</h2>
-    <p>Run the common steps from a terminal: list your pull requests, open one, comment and publish. Add <code>--json</code> for machine-readable output.</p>
+    <p>Run the common steps from a terminal: list your pull requests, open one, comment, run the tests near the change and publish. Add <code>--json</code> for machine-readable output.</p>
   </div>
   <div class="code"><pre tabindex="0" role="region" aria-label="Command example"><code data-copy>clusia prs
 clusia open octo/hello#7
 clusia review comment octo/hello#7 src/lib.rs:42 &quot;Is the lock needed?&quot;
+clusia tests octo/hello#7 --run --near
 clusia review publish octo/hello#7 --verdict approve</code></pre><button class="copy" aria-label="Copy the CLI commands">Copy</button></div>
 </section>
 

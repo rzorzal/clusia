@@ -40,16 +40,18 @@ test('the hero sits on the sky with the lockup, the promise, the install block a
   assert.match(hero, /<path class="lockup-tag" d="M80\.08/);
   assert.ok(!/<img\b/.test(hero), 'no lockup images left in the hero');
   assert.match(hero, /<h1>PR Reviews for Humans<\/h1>/);
-  assert.ok(hero.includes('A macOS app for reviewing pull requests carefully, with your own AI tools at your side. Free and open source.'));
+  assert.ok(hero.includes('A macOS app that runs the pull request you review: its tests, its system and a load test against main.'));
+  assert.ok(hero.includes('Free and open source.'));
   assert.ok(hero.includes(INSTALL_BLOCK), 'install block in the hero');
   assert.match(hero, /<a [^>]*href="install\.html"[^>]*>Install guide/);
   assert.match(hero, /<a [^>]*href="quick-start\.html"[^>]*>Quick start/);
   assert.ok(!html.includes('What it does'), 'the placeholder label is gone');
 });
 
-test('the story runs hero, three features, the way on, then the beach', () => {
+test('the story runs hero, four features led by running the change, the way on, then the beach', () => {
   const order = [
     'class="hero"',
+    '>It runs the change</h2>',
     '>A review you control</h2>',
     '>Your harness, your models</h2>',
     '>Always at hand</h2>',
@@ -66,6 +68,7 @@ test('the story runs hero, three features, the way on, then the beach', () => {
 });
 
 for (const [heading, shot] of [
+  ['It runs the change', 'sp4-m3d-cockpit-load'],
   ['A review you control', 'sp1-m5b-review'],
   ['Your harness, your models', 'sp2-m1-agent-chat'],
   ['Always at hand', 'sp1-tray-readable'],
@@ -176,7 +179,7 @@ test('the moon keeps clear of the headline, and the sea mirrors the sun and the 
 test('the landscape keeps passing between the panels', () => {
   const ground = between(html, '<div class="ground">', '\n</div>\n</main>');
   const order = [...ground.matchAll(/<section class="panel|<div class="strip"/g)].map((m) => (m[0].includes('strip') ? 'strip' : 'panel'));
-  assert.deepEqual(order, ['panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel']);
+  assert.deepEqual(order, ['panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel']);
   for (const s of ground.split('<div class="strip"').slice(1)) {
     const piece = s.slice(0, s.indexOf('\n</div>'));
     const speeds = [...piece.matchAll(/data-drift="(-?[\d.]+)"/g)].map((m) => Number(m[1]));
