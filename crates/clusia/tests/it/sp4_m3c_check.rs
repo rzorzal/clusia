@@ -33,7 +33,7 @@ fn the_script_parses() {
 #[test]
 fn it_keeps_to_the_owners_pull_requests_and_asks_before_each_step() {
     let text = source();
-    assert!(text.contains("[ -n \"$PR\" ] || PR=\"rzorzal/blog#37\""));
+    assert!(text.contains("[ -n \"$PR\" ] || PR=\"rzorzal/clusia-sample-node#1\""));
     assert!(text.contains("if [ \"$OWNER\" != rzorzal ]; then"));
     for command in [
         "clusia tests \"$PR\" --write-loads",
@@ -79,5 +79,5 @@ fn the_readme_documents_load_this_pr_vs_main() {
         .lines()
         .find(|l| l.starts_with("- `sp4-m3c-check.sh"))
         .expect("Development lists the check");
-    assert!(line.contains("rzorzal/blog#37"), "{line}");
+    assert!(line.contains("rzorzal/clusia-sample-node#1"), "{line}");
 }
