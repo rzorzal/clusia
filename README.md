@@ -24,20 +24,23 @@ curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | ba
 
 The script:
 
-- builds Clúsia with [Homebrew](https://brew.sh) when you have it, and otherwise directly with Rust (installing the Xcode command line tools and Rust first if they are missing);
+- downloads the prebuilt binaries of the latest [release](https://github.com/rzorzal/clusia/releases) (Apple silicon and Intel in one download) and checks them against the release's `SHA256SUMS`;
 - runs `clusia install`, which puts **Clusia.app** in `/Applications` (or `~/Applications`), registers the background service to start at login, and links `clusia` into `/usr/local/bin` (or `~/.local/bin`);
 - opens the app.
 
-**Requirements:** macOS on Apple silicon or Intel, about 5 minutes and about 2 GB of free disk for the first build. Homebrew is optional. The script never uses `sudo`.
+The binaries are signed ad hoc, not with an Apple Developer ID. So that Gatekeeper lets them run, the script removes the `com.apple.quarantine` attribute from the files it has just downloaded and verified, and from nothing else. Before the first release, or with `--from-source`, it builds Clúsia instead: with [Homebrew](https://brew.sh) when you have it, otherwise directly with Rust (installing the Xcode command line tools and Rust first if they are missing).
+
+**Requirements:** macOS 13 or later on Apple silicon or Intel. A build from source takes about 5 minutes and about 2 GB of free disk. The script never uses `sudo`. `clusia doctor` checks the install afterwards and says how to fix what it finds.
 
 **Updating:** run the same command again. It replaces the app and keeps your settings and the notification permission.
 
 | Option | Environment | What it does |
 |---|---|---|
 | `--dry-run` | `CLUSIA_DRY_RUN` | Prints every step and changes nothing |
-| `--no-brew` | `CLUSIA_NO_BREW` | Builds directly even when Homebrew is installed |
+| `--from-source` | `CLUSIA_FROM_SOURCE` | Builds from source instead of downloading the release |
+| `--no-brew` | `CLUSIA_NO_BREW` | Builds from source directly, even when Homebrew is installed |
 | `--no-open` | `CLUSIA_NO_OPEN` | Does not open the app at the end |
-| `--ref REF` | `CLUSIA_REF` | Installs a branch or tag instead of `main` |
+| `--ref REF` | `CLUSIA_REF` | Builds a branch or tag instead of `main` |
 
 Through the pipe, pass options after `bash -s --`:
 
@@ -45,10 +48,10 @@ Through the pipe, pass options after `bash -s --`:
 curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --no-brew
 ```
 
-**Homebrew by hand**, the same two steps the script runs:
+**Homebrew by hand:** the formula installs the release binaries (add `--HEAD` to build `main` instead), then `clusia install` finishes the job:
 
 ```sh
-brew install --HEAD rzorzal/clusia/clusia
+brew install rzorzal/clusia/clusia        # or: brew install --HEAD rzorzal/clusia/clusia
 clusia install --from "$(brew --prefix clusia)/libexec/bin"
 ```
 
