@@ -455,10 +455,11 @@ fn the_comment_step_sees_draft_items_appear_and_a_write_that_ignores_ctrl_c_is_e
 }
 
 #[test]
-fn the_readme_names_the_check_the_two_commands_and_the_setting() {
-    let readme =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-            .unwrap();
+fn the_docs_name_the_check_the_two_commands_and_the_setting() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let readme = ["CONTRIBUTING.md", "docs/cli.md", "docs/agent.md"]
+        .map(|file| std::fs::read_to_string(root.join(file)).unwrap())
+        .join("\n");
     for needle in [
         "sp3-m3-check.sh --pr owner/repo#N",
         "`clusia story owner/repo#123",
@@ -466,7 +467,7 @@ fn the_readme_names_the_check_the_two_commands_and_the_setting() {
         "**Story and Calls.**",
         "Write the story when I open Story",
     ] {
-        assert!(readme.contains(needle), "{needle} is not in the README");
+        assert!(readme.contains(needle), "{needle} is not in the docs");
     }
 }
 

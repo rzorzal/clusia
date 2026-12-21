@@ -1,5 +1,5 @@
 //! The load owner-check script parses, keeps to the owner's own `rzorzal/*` pull requests and
-//! asks before every step that spends or starts something; the README documents the feature.
+//! asks before every step that spends or starts something; the docs document the feature.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,8 +12,12 @@ fn source() -> String {
     std::fs::read_to_string(root().join("scripts/sp4-m3c-check.sh")).unwrap()
 }
 
-fn readme() -> String {
-    std::fs::read_to_string(root().join("README.md")).unwrap()
+fn docs() -> String {
+    std::fs::read_to_string(root().join("docs/run-the-change.md")).unwrap()
+}
+
+fn contributing() -> String {
+    std::fs::read_to_string(root().join("CONTRIBUTING.md")).unwrap()
 }
 
 #[test]
@@ -53,10 +57,10 @@ fn it_keeps_to_the_owners_pull_requests_and_asks_before_each_step() {
 }
 
 #[test]
-fn the_readme_documents_load_this_pr_vs_main() {
-    let text = readme();
+fn the_docs_document_load_this_pr_vs_main() {
+    let text = docs();
     let section = text
-        .split("### Load: this PR vs main")
+        .split("## Load: this PR vs main\n")
         .nth(1)
         .expect("the section exists");
     let section = section.split("\n## ").next().unwrap();
@@ -75,9 +79,10 @@ fn the_readme_documents_load_this_pr_vs_main() {
     ] {
         assert!(section.contains(needle), "{needle}");
     }
-    let line = text
+    let contributing = contributing();
+    let line = contributing
         .lines()
         .find(|l| l.starts_with("- `sp4-m3c-check.sh"))
-        .expect("Development lists the check");
+        .expect("CONTRIBUTING lists the check");
     assert!(line.contains("rzorzal/clusia-sample-node#1"), "{line}");
 }

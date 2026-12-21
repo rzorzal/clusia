@@ -2,7 +2,7 @@
 //! pull requests, asks before it spends anything, and approves, installs, starts an engine,
 //! removes a Docker object or publishes nothing. No test runs a real agent or engine through the
 //! script: the `clusia` and `docker` it finds are fakes that record what they were asked.
-//! The README section that documents the feature is checked here too.
+//! The docs section that documents the feature is checked here too.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -321,12 +321,13 @@ fn a_full_run_only_reads_asks_and_discards() {
 }
 
 #[test]
-fn the_readme_documents_start_the_system() {
-    let readme =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-            .unwrap();
+fn the_docs_document_start_the_system() {
+    let readme = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/run-the-change.md"),
+    )
+    .unwrap();
     let section = readme
-        .split("### Start the system")
+        .split("## Start the system\n")
         .nth(1)
         .expect("the section exists");
     let section = section.split("\n## ").next().unwrap();
@@ -364,14 +365,15 @@ fn the_network_step_says_what_on_allows() {
 }
 
 #[test]
-fn the_readme_lists_the_owner_check() {
-    let readme =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-            .unwrap();
+fn contributing_lists_the_owner_check() {
+    let readme = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../CONTRIBUTING.md"),
+    )
+    .unwrap();
     let line = readme
         .lines()
         .find(|l| l.starts_with("- `sp4-m3a-check.sh"))
-        .expect("Development lists the check");
+        .expect("CONTRIBUTING lists the check");
     for needle in [
         "rzorzal/blog#37",
         "127.0.0.1 only",

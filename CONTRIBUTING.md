@@ -104,7 +104,7 @@ in `scripts/` walk through them; each asks before it does anything, and none pub
 - `sp4-m1c-check.sh [rzorzal/blog#37]`: Run Function tests;
 - `sp4-m2a-check.sh`: the QA cockpit's engine from the command line;
 - `sp4-m2b-check.sh [rzorzal/blog#37]`: the QA cockpit's screen;
-- `sp4-m3a-check.sh [rzorzal/blog#37]`: the system's engine and CLI (it starts the PR's code in a container on 127.0.0.1 only);
+- `sp4-m3a-check.sh [rzorzal/blog#37]`: the system's engine and CLI (it spends one recipe turn, starts the PR's code in a container on 127.0.0.1 only, asks before allowing network and approves nothing for you);
 - `sp4-m3b-check.sh [rzorzal/clusia-sample-node#1]`: the System sub-tab;
 - `sp4-m3c-check.sh [rzorzal/clusia-sample-node#1]`: load tests, this PR vs main, from the terminal;
 - `sp4-m3d-check.sh`: the QA cockpit's Load group in the window;
