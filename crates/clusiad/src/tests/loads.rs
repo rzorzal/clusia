@@ -597,7 +597,16 @@ pub(crate) async fn write_loads(shared: &Arc<Shared>, pr: &PrRef, ask: LoadAsk) 
             .map(|l| (l.title.clone(), l.slug.clone()))
             .collect(),
         ask: ask.clone(),
+        system_env: BTreeMap::new(),
+        system_note: None,
     };
+    if let RecipeState::Valid { recipe, .. } = env::recipe_state(&worktree)
+        && let Some(system) = &recipe.system
+    {
+        ctx.system_env = recipe.tests.env.clone();
+        ctx.system_env.extend(system.env.clone());
+        ctx.system_note = system.note.clone();
+    }
     let prompt = load_prompt(&ctx);
     ctx.forked = false;
     let spec = Spec {
