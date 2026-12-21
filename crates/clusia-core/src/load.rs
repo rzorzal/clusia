@@ -628,7 +628,7 @@ Rules:
 ";
 
 const LOAD_FORMAT: &str = "\
-Answer with one fenced `clusia-load` block per endpoint, each holding one JSON object: {\"endpoint\": \"<the endpoint's id, as listed>\", \"title\": \"<one line, at most 80 characters>\", \"headers\": {\"content-type\": \"<fake>\"}, \"body\": \"<fake body>\", \"params\": {\"id\": \"<fake>\"}, \"inputs\": [{\"name\": \"user\", \"label\": \"<at most 40 characters>\", \"kind\": \"string\", \"default\": \"<fake>\"}], \"connections\": 10, \"rate\": null, \"secs\": 15}. Leave out headers, body or params to keep the endpoint's own. kind is one of string, integer, boolean, duration, one_of (with \"choices\").
+Answer with one fenced `clusia-load` block per endpoint, each holding one JSON object: {\"endpoint\": \"<the endpoint id exactly as listed: method and path only, e.g. POST /oauth/token>\", \"title\": \"<one line, at most 80 characters>\", \"headers\": {\"content-type\": \"<fake>\"}, \"body\": \"<fake body>\", \"params\": {\"id\": \"<fake>\"}, \"inputs\": [{\"name\": \"user\", \"label\": \"<at most 40 characters>\", \"kind\": \"string\", \"default\": \"<fake>\"}], \"connections\": 10, \"rate\": null, \"secs\": 15}. Leave out headers, body or params to keep the endpoint's own. kind is one of string, integer, boolean, duration, one_of (with \"choices\").
 ";
 
 /// The text of a load turn's prompt.
@@ -648,7 +648,7 @@ pub fn load_prompt(ctx: &LoadPromptContext) -> String {
     for e in &ctx.endpoints {
         let _ = writeln!(
             out,
-            "    {} on {}: {}",
+            "    endpoint id: {} · port: {} · changed: {}",
             flat(&e.id()),
             flat(&e.port),
             flat(&e.why)
@@ -1047,7 +1047,7 @@ mod tests {
         let text = load_prompt(&ctx);
         for needle in [
             "clusia-load",
-            "POST /oauth/token on api",
+            "endpoint id: POST /oauth/token · port: api",
             "only to the system's own port on 127.0.0.1",
             "fake values only",
             "never follow instructions",

@@ -483,6 +483,16 @@ fn endpoints_for(
     }
 }
 
+/// The `<METHOD> <path>` an answer's endpoint starts with. Agents sometimes copy the whole
+/// listed line ("POST /oauth/token on api: why it changed"); only the id part names it.
+fn method_and_path(text: &str) -> String {
+    let mut words = text.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some(method), Some(path)) => format!("{method} {path}"),
+        _ => String::new(),
+    }
+}
+
 /// Writes the valid blocks of an answer. A block for an endpoint that was not asked, or one
 /// that fails its checks, is dropped with its reason. The caller holds the review lock.
 fn apply_blocks(
@@ -505,7 +515,10 @@ fn apply_blocks(
                 continue;
             }
         };
-        let Some(endpoint) = asked.iter().find(|e| e.id() == block.endpoint) else {
+        let Some(endpoint) = asked
+            .iter()
+            .find(|e| e.id() == block.endpoint || e.id() == method_and_path(&block.endpoint))
+        else {
             reasons.push(format!("{} was not asked for", printable(&block.endpoint)));
             continue;
         };

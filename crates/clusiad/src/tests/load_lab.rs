@@ -209,6 +209,22 @@ async fn a_hostile_load_block_is_dropped_with_its_reason() {
 }
 
 #[tokio::test]
+async fn an_endpoint_copied_with_its_listed_line_is_still_written() {
+    let block = json!({
+        "endpoint": "POST /widgets on api: widgets are now created in one batch",
+        "title": "Create widgets under load"
+    });
+    let turn = Turn::answer_blocks("One load test.", &[load_block(block)]);
+    let lab = load_lab(vec![turn], true).await;
+    let out = write_loads(&lab.shared, &pr(7), LoadAsk::Fresh).await;
+    assert!(matches!(out, Outcome::Ok(Reply::Ack)));
+    settled(&lab, 7).await;
+    let view = read(&lab.shared, &pr(7)).await.view;
+    assert_eq!(view.loads.len(), 1, "{:?}", view.failed);
+    assert_eq!(view.loads[0].endpoint, "POST /widgets");
+}
+
+#[tokio::test]
 async fn write_loads_needs_the_endpoints() {
     let lab = load_lab(vec![], false).await;
     assert_eq!(
