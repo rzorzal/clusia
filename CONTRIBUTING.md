@@ -73,6 +73,16 @@ bash site/tools/gate.sh
 - Code, tests and docs name only the demo repositories `rzorzal/*`, `acme/widgets` and the users
   octo, mona and hubot. Never a real employer's or client's repositories or data.
 - New dependencies, a Bevy upgrade or a toolchain change: ask in an issue first.
+- Sign off every commit (`git commit -s`). See below.
+
+## Developer Certificate of Origin
+
+Clúsia uses the [Developer Certificate of Origin](https://developercertificate.org) (DCO), not a
+contributor license agreement. By adding a `Signed-off-by: Your Name <you@example.com>` line to a
+commit, you state that you wrote the change or otherwise have the right to submit it under the
+project's license (Apache-2.0). `git commit -s` adds the line from your git `user.name` and
+`user.email`. A check on every pull request fails when a commit lacks it. To fix a branch, run
+`git rebase --signoff main` and push again with `--force-with-lease`.
 
 ## Owner checks
 
