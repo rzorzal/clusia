@@ -390,44 +390,61 @@ fn steps_to_run(plan: &clusia_core::tests::SetupPlan) -> bool {
         || !system_steps_done(plan)
 }
 
-/// What a review can do with its system, first match first.
-fn support_of(snap: &Snapshot) -> SystemSupport {
+/// What any system of a review needs, first match first: the plan, when nothing is missing
+/// before the approvals.
+fn prerequisites(snap: &Snapshot) -> Result<&clusia_core::tests::SetupPlan, SystemSupport> {
     let unavailable = |reason: String| SystemSupport::Unavailable { reason };
     if let Some(problem) = &snap.shipped {
-        return unavailable(problem.clone());
+        return Err(unavailable(problem.clone()));
     }
     let Some(env) = &snap.env else {
-        return unavailable(super::GENERATE_FIRST.into());
+        return Err(unavailable(super::GENERATE_FIRST.into()));
     };
     let recipe = match &snap.recipe {
-        RecipeState::Missing => return unavailable(super::NO_RECIPE.into()),
-        RecipeState::Problem(message) => return unavailable(message.clone()),
+        RecipeState::Missing => return Err(unavailable(super::NO_RECIPE.into())),
+        RecipeState::Problem(message) => return Err(unavailable(message.clone())),
         RecipeState::Valid { recipe, .. } => recipe,
     };
     if recipe.system.is_none() {
-        return SystemSupport::NoSystem;
+        return Err(SystemSupport::NoSystem);
     }
     if env.runner == RunnerKind::Local {
-        return SystemSupport::NeedsContainer;
+        return Err(SystemSupport::NeedsContainer);
     }
     let Some(plan) = &snap.plan else {
-        return unavailable(super::GENERATE_FIRST.into());
+        return Err(unavailable(super::GENERATE_FIRST.into()));
     };
     if let Some(blocked) = &plan.blocked {
-        return SystemSupport::NeedsSetup {
+        return Err(SystemSupport::NeedsSetup {
             reason: blocked.clone(),
-        };
+        });
     }
-    // Something still has to be built or run: the setup comes first. A plan that is not ready
-    // only for want of a yes asks for that yes.
+    // Something still has to be built or run: the setup comes first.
     if steps_to_run(plan) {
+        return Err(SystemSupport::NeedsSetup {
+            reason: SET_UP_FIRST.into(),
+        });
+    }
+    Ok(plan)
+}
+
+/// What a review can do with its system, first match first. A plan that is not ready only for
+/// want of a yes asks for that yes.
+fn support_of(snap: &Snapshot) -> SystemSupport {
+    let plan = match prerequisites(snap) {
+        Ok(plan) => plan,
+        Err(support) => return support,
+    };
+    let approved = plan.system.as_ref().is_some_and(|s| s.approved);
+    if !approved || !plan.commands_approved {
+        return SystemSupport::NeedsApproval;
+    }
+    // Approved, but not ready for another reason, such as a mount check that a restarted
+    // daemon has not made again: the setup runs again, nothing needs a new yes.
+    if !plan.ready {
         return SystemSupport::NeedsSetup {
             reason: SET_UP_FIRST.into(),
         };
-    }
-    let approved = plan.system.as_ref().is_some_and(|s| s.approved);
-    if !plan.ready || !approved {
-        return SystemSupport::NeedsApproval;
     }
     SystemSupport::Ready
 }
@@ -460,9 +477,8 @@ fn port_views(spec: &SystemSpec) -> Vec<PortView> {
 /// What main's system can do: everything the pull request's needs but its approval, then
 /// main's worktree ready and main's own approval of the SYSTEM section.
 fn main_support(snap: &Snapshot, main: &MainState) -> SystemSupport {
-    match support_of(snap) {
-        SystemSupport::Ready | SystemSupport::NeedsApproval => {}
-        other => return other,
+    if let Err(other) = prerequisites(snap) {
+        return other;
     }
     if !main.ready {
         return SystemSupport::NeedsSetup {
@@ -2522,6 +2538,27 @@ mod tests {
         assert_eq!(
             system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
             SystemSupport::NeedsApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_plan_a_restarted_daemon_has_not_checked_asks_for_setup_not_a_yes() {
+        let (lab, _api) = system_lab(vec![]).await;
+        // A restarted daemon has not checked the image's mount yet.
+        lab.shared
+            .tests
+            .mounts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let plan = plan_of(&lab, 7).await;
+        assert!(!plan.ready);
+        assert!(plan.system.as_ref().is_some_and(|s| s.approved));
+        assert_eq!(
+            system_of(system(&lab.shared, &pr(7), RunSide::Pr).await).support,
+            SystemSupport::NeedsSetup {
+                reason: SET_UP_FIRST.into()
+            }
         );
     }
 
