@@ -20,11 +20,13 @@ const between = (html, open, close) => {
 };
 const attr = (attrs, name) => (attrs.match(new RegExp(`\\s${name}="([^"]*)"`)) ?? [])[1] ?? null;
 
-// Pixel size of the file behind an `assets/…` src: PNG from its IHDR chunk, SVG from its root width/height.
+// Pixel size of the file behind an `assets/…` src: PNG from its IHDR chunk, GIF from its screen
+// descriptor, SVG from its root width/height.
 function intrinsicSize(src) {
   const file = src.startsWith('assets/') ? DOCS + src : SITE + src;
   const bytes = readFileSync(file);
   if (src.endsWith('.png')) return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+  if (src.endsWith('.gif')) return [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
   const root = bytes.toString('utf8').match(/<svg\b[^>]*>/)[0];
   return [Number(attr(root, 'width')), Number(attr(root, 'height'))];
 }

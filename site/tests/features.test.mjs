@@ -15,12 +15,14 @@ const FEATURES = [
   ["Run the pull request's tests, isolated", 'sp4-m1b-tests-auto'],
   ['Start the system and call it', 'sp4-m3b-system-running'],
   ['Load this PR against main', 'sp4-m3d-cockpit-load'],
+  ['Look here first', 'look-first'],
   ['Review in a local worktree', 'sp1-m5b-review'],
   ['Rich comments with a preview of what GitHub will show', 'sp1-m5c-composer'],
   ['Drafts that follow the code: revalidation after new commits', 'sp2-m4-revalidated'],
   ['One review, published when you are ready', 'sp2-m4-banner'],
   ['A chat with your own agent per review', 'sp2-m1-agent-chat'],
   ['It reads, you decide: the permission modal', 'sp2-m2-permission'],
+  ['What your agent spent', 'm-b1-usage-harness'],
   ['Security check and audit', 'sp2-m3-security'],
   ['Diagrams of the change', 'sp3-m1-diagrams'],
   ['Always at hand in the menu bar', 'sp1-tray-readable'],
@@ -42,7 +44,7 @@ test('each feature is an h2 with its screenshot pair, swapping by scheme', () =>
     assert.match(s, new RegExp(`<img class="shot-dark" src="assets/${pair}-dark\\.png"`), pair);
     assert.match(s, /<p>[^<]+<\/p>/);
   }
-  assert.equal([...main.matchAll(/<img\b[^>]*assets\/sp[^>]*>/g)].length, FEATURES.length * 2, 'no other screenshot');
+  assert.equal([...main.matchAll(/<img\b[^>]*class="shot-(?:light|dark)"[^>]*>/g)].length, FEATURES.length * 2, 'no other screenshot');
 });
 
 test('the CLI is a terminal block of demo commands, not an image', () => {

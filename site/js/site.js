@@ -152,6 +152,16 @@ function init() {
   root.classList.add('js');
   lightbox(root);
 
+  // The tour loops on its own and a click pauses it; with reduced motion it waits, with controls.
+  for (const video of document.querySelectorAll('.tour video')) {
+    if (still) {
+      video.removeAttribute('autoplay');
+      video.pause();
+      video.controls = true;
+    }
+    video.addEventListener('click', () => (video.paused ? video.play() : video.pause()));
+  }
+
   if (!still) {
     parallax(
       [...document.querySelectorAll('.restinga .layer')].map((layer) => [layer, Number(layer.dataset.depth) || 0]),
