@@ -203,6 +203,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         Command::RunCheck { pr, kind } => checks::run(shared, &pr, kind).await,
         Command::StopCheck { pr, kind } => checks::stop(shared, &pr, kind),
         Command::GetChecks { pr } => checks::get(shared, &pr),
+        Command::GetLookFirst { pr, wait } => crate::look::get(shared, &pr, wait).await,
         Command::GetHiddenComments { pr } => crate::hidden::get(shared, &pr).await,
         Command::ShowComments { pr, keys } => crate::hidden::show_all(shared, &pr, &keys).await,
         Command::SetCommentHidden { pr, key, posts } => {

@@ -1003,6 +1003,11 @@ pub fn stage(world: &mut World, scene: Scene) {
             accept_demo_finding(&mut ready, now);
         }
         Scene::AuditsAll => ui.section = ReviewSection::Audits,
+        Scene::LookFirst => {
+            ui.section = ReviewSection::Look;
+            ui.look = Some(fixture::demo_look(&ready.view, now));
+            ui.look_asked = true;
+        }
         Scene::Revalidated | Scene::RevalidatedBanner => {
             let (draft, proposals) = fixture::demo_revalidation(now);
             ready.view.review.draft = draft;
@@ -1506,6 +1511,18 @@ mod tests {
                         testing::count::<crate::screens::review::agent::PermissionModal>(&mut app),
                         1
                     );
+                }
+                Scene::LookFirst => {
+                    assert_eq!(tab.ui.section, ReviewSection::Look);
+                    assert_eq!(
+                        testing::count::<crate::screens::review::look::LookJump>(&mut app),
+                        tab.ui.look.as_ref().map_or(0, |p| {
+                            p.ranked.len().min(clusia_view::look::LOOK_TOP)
+                                + p.skim.len().min(clusia_view::look::SKIM_TOP)
+                        }),
+                        "a row per ranked and skimmable change"
+                    );
+                    assert!(testing::shows(&mut app, "Look here first"));
                 }
                 Scene::Security => assert_eq!(tab.ui.section, ReviewSection::Security),
                 Scene::Audits => {

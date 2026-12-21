@@ -452,6 +452,22 @@ pub fn subgraph(
     }
 }
 
+/// How many distinct functions call each local function, over every resolved call.
+pub fn caller_counts(resolved: &Resolved) -> HashMap<FunctionId, u32> {
+    let mut callers: HashMap<&FunctionId, BTreeSet<&FunctionId>> = HashMap::new();
+    for (from, target, _) in &resolved.edges {
+        if let Target::Local { ids } = target {
+            for id in ids {
+                callers.entry(id).or_default().insert(from);
+            }
+        }
+    }
+    callers
+        .into_iter()
+        .map(|(id, from)| (id.clone(), u32::try_from(from.len()).unwrap_or(u32::MAX)))
+        .collect()
+}
+
 /// Functions whose qualified name matches `query`, case-insensitively: an exact qualified
 /// name first, then an exact bare name, then a substring of the qualified name; by id within a
 /// rank, at most `FIND_MAX`.
@@ -523,6 +539,22 @@ mod tests {
             depth,
             expand,
         )
+    }
+
+    #[test]
+    fn caller_counts_count_each_calling_function_once() {
+        let index = index_with(&[("src/api.rs", API)], &["tokio"]);
+        let counts = caller_counts(&resolve(&index));
+        let g = api_graph(3);
+        for node in g.nodes.iter().filter(|n| n.function.is_some()) {
+            let id = node.function.as_ref().expect("filtered");
+            assert_eq!(
+                counts.get(id).copied().unwrap_or(0),
+                node.callers,
+                "{}",
+                id.0
+            );
+        }
     }
 
     fn api_graph(depth: u8) -> CallGraph {

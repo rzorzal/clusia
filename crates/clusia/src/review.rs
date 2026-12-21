@@ -6,6 +6,7 @@ use clusia_core::{DayCount, DraftKind, ItemStatus, PrRef, Side, Verdict};
 use clusia_protocol::{
     AnchorInput, Command as Request, Event, LoadStepKind, NewsItem, Reply, StepStatus, topics,
 };
+use clusia_view::look::{LOOK_TOP, SKIM_TOP, look_lines};
 use serde_json::json;
 
 use crate::agent::printable;
@@ -264,6 +265,7 @@ pub(crate) async fn run(
         | ReviewCommand::Edit { pr: p, .. }
         | ReviewCommand::Rm { pr: p, .. }
         | ReviewCommand::Publish { pr: p, .. }
+        | ReviewCommand::Look { pr: p }
         | ReviewCommand::Close { pr: p }
         | ReviewCommand::Discard { pr: p } => Some(parse_pr(p)?),
     };
@@ -407,6 +409,16 @@ pub(crate) async fn run(
                 other => Err(unexpected(other)),
             }
         }
+        (ReviewCommand::Look { .. }, Some(pr)) => match client
+            .request(Request::GetLookFirst { pr, wait: true })
+            .await?
+        {
+            Reply::LookFirst(page) => Ok(Output {
+                human: look_lines(&page, LOOK_TOP, SKIM_TOP).join("\n"),
+                json: serde_json::to_value(&page).unwrap_or_default(),
+            }),
+            other => Err(unexpected(other)),
+        },
         (ReviewCommand::Close { .. }, Some(pr)) => {
             client.request(Request::CloseReview { pr }).await?;
             Ok(Output {

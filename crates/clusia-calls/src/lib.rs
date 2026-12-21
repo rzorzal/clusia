@@ -14,7 +14,7 @@ mod story_order;
 mod testkit;
 
 pub use changes::{ChangeKind, ChangedFunction, changed_functions, signature_text};
-pub use graph::{CallGraph, GraphEdge, GraphNode, NodeKind, find, subgraph};
+pub use graph::{CallGraph, GraphEdge, GraphNode, NodeKind, caller_counts, find, subgraph};
 pub use index::{
     Call, CallIndex, Function, FunctionId, Import, Indexer, Skipped, SourceFile,
     dependencies_from_manifests,

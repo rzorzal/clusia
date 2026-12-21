@@ -21,6 +21,7 @@ mod inbox;
 mod local;
 mod lock;
 mod login;
+mod look;
 mod media;
 mod news;
 mod notifications;

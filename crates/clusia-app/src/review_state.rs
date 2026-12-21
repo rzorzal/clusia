@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use bevy::prelude::*;
 use clusia_core::config::{DiffView, HarnessKind};
+use clusia_core::look::LookFirst;
 use clusia_core::{PrRef, Side, ThreadRef, Verdict};
 use clusia_protocol::{
     ErrorCode, LoadStep, LoadStepKind, NewsItem, PublishResult, ReviewView, StepStatus,
@@ -24,6 +25,8 @@ pub const LOST_WHILE_SAVING: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReviewSection {
+    /// *Look here first*: where the risk is. A newly opened review starts here.
+    Look,
     Diagrams,
     Security,
     #[default]
@@ -34,7 +37,8 @@ pub enum ReviewSection {
 }
 
 impl ReviewSection {
-    pub const ALL: [ReviewSection; 6] = [
+    pub const ALL: [ReviewSection; 7] = [
+        ReviewSection::Look,
         ReviewSection::Diagrams,
         ReviewSection::Security,
         ReviewSection::Diff,
@@ -45,6 +49,7 @@ impl ReviewSection {
 
     pub fn label(self) -> &'static str {
         match self {
+            ReviewSection::Look => "Look first",
             ReviewSection::Diagrams => "Diagrams",
             ReviewSection::Security => "Security",
             ReviewSection::Diff => "Diff",
@@ -57,6 +62,7 @@ impl ReviewSection {
     /// The id the daemon keeps for a tab's section.
     pub fn id(self) -> &'static str {
         match self {
+            ReviewSection::Look => "look",
             ReviewSection::Diagrams => "diagrams",
             ReviewSection::Security => "security",
             ReviewSection::Diff => "diff",
@@ -288,6 +294,12 @@ pub struct TabUi {
     pub calls_depth: Option<u8>,
     /// The Calls view's Depth menu is open.
     pub calls_depth_menu: bool,
+    /// *Look here first* as the daemon ranked it last.
+    pub look: Option<LookFirst>,
+    /// The daemon could not rank the changes.
+    pub look_failed: bool,
+    /// `GetLookFirst` was asked for and nothing since made its answer old.
+    pub look_asked: bool,
 }
 
 impl Default for TabUi {
@@ -328,6 +340,9 @@ impl Default for TabUi {
             calls_expand: Vec::new(),
             calls_depth: None,
             calls_depth_menu: false,
+            look: None,
+            look_failed: false,
+            look_asked: false,
         }
     }
 }
@@ -525,7 +540,9 @@ pub fn open_new_tabs(
         let harness = &model.snapshot.config.harness;
         tab.ui.opened_with = Some((harness.kind, harness.display_name()));
         tab.ui.opened_program = harness.program.clone();
-        // A restored tab comes back in the section it showed.
+        // A newly opened review starts on *Look here first*; a restored tab comes back in the
+        // section it showed.
+        tab.ui.section = ReviewSection::Look;
         if let Some(section) = memory.sections.remove(&pr) {
             tab.ui.section = section;
         }
@@ -573,6 +590,7 @@ pub(crate) fn apply(
                 tab.ui.opening = false;
                 tab.ui.news_pending = false;
                 tab.ui.open_error = None;
+                tab.ui.look_asked = false;
                 tab.phase = Phase::Ready(Box::new(Ready {
                     view: *view,
                     news,
@@ -590,6 +608,7 @@ pub(crate) fn apply(
                 tab.ui.opening = false;
                 tab.ui.news_pending = true;
                 tab.ui.open_error = None;
+                tab.ui.look_asked = false;
                 tab.phase = Phase::Ready(Box::new(Ready {
                     view: *view,
                     news: Vec::new(),
@@ -914,7 +933,11 @@ mod tests {
             DiffMode::Split,
             "seeded from appearance.diff_view"
         );
-        assert_eq!(tab.ui.section, ReviewSection::Diff);
+        assert_eq!(
+            tab.ui.section,
+            ReviewSection::Look,
+            "a new review opens on Look first"
+        );
         assert_eq!(tab.ui.shown, SHOW_STEP);
         assert_eq!(testing::recorded(&mut app), [Ask::OpenReview(pr())]);
         app.update();
@@ -1087,11 +1110,11 @@ mod tests {
         assert_eq!(opens(&mut app), [Ask::OpenReview(pr())]);
     }
 
-    /// The asks recorded since the last call, without the read of the hidden comments that a
-    /// cached tab makes once the connection is live.
+    /// The asks recorded since the last call, without the reads of the hidden comments and of
+    /// Look first that a cached tab makes once the connection is live.
     fn opens(app: &mut App) -> Vec<Ask> {
         let mut asks = testing::recorded(app);
-        asks.retain(|a| !matches!(a, Ask::GetHiddenComments(_)));
+        asks.retain(|a| !matches!(a, Ask::GetHiddenComments(_) | Ask::GetLookFirst(_)));
         asks
     }
 

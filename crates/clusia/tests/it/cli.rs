@@ -851,6 +851,15 @@ mod review_flow {
         assert!(stdout(&o).contains("worktree: "), "{}", stdout(&o));
         assert!(stderr(&o).contains("✓ branch"), "stderr={:?}", stderr(&o));
 
+        let o = run(&["review", "look", "acme/widgets#7"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let look = stdout(&o);
+        assert!(look.starts_with("About 2 min to read"), "{look}");
+        assert!(look.contains("  1. feature.txt:1–4  +4 −0"), "{look}");
+        let o = run(&["--json", "review", "look", "acme/widgets#7"]);
+        let page: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        assert_eq!(page["ranked"][0]["path"], "feature.txt", "{page}");
+
         let o = run(&[
             "review",
             "comment",
