@@ -2286,6 +2286,16 @@ async fn fetch(client: &mut Client, snap: &mut Snapshot, what: Refresh) -> Resul
     {
         snap.auth = Some(a);
     }
+    if what.usage {
+        // Each review's answer carries the week too.
+        let stale = std::mem::take(&mut snap.usage_stale);
+        if stale.is_empty() {
+            fetch_usage(client, snap, None).await?;
+        }
+        for pr in stale {
+            fetch_usage(client, snap, Some(pr)).await?;
+        }
+    }
     // One scan answers both: the first-run screen and the agents every other screen reads.
     let first_run = what.first_run && snap.first_run_wanted();
     if (first_run || what.harnesses)
@@ -2310,6 +2320,21 @@ async fn fetch(client: &mut Client, snap: &mut Snapshot, what: Refresh) -> Resul
         } else {
             GiphyKey::Missing
         };
+    }
+    Ok(())
+}
+
+/// What the agent spent this week and, with `pr`, in that review.
+async fn fetch_usage(
+    client: &mut Client,
+    snap: &mut Snapshot,
+    pr: Option<PrRef>,
+) -> Result<(), String> {
+    if let Some(Reply::Usage(mut usage)) = request(client, Command::GetUsage { pr }).await? {
+        if let Some(review) = usage.review.take() {
+            snap.review_usage.insert(review.pr, review.totals);
+        }
+        snap.usage = Some(usage);
     }
     Ok(())
 }
@@ -2942,6 +2967,7 @@ async fn fetch_log(
         teller.send(Tell::Agent(state));
     }
     send_rules(client, snap, open, teller, &pr).await?;
+    fetch_usage(client, snap, Some(pr.clone())).await?;
     let waiting = request(client, Command::GetPermissions { pr: pr.clone() }).await?;
     handle_buffered(client, snap, open, teller).await?;
     // A window that was not listening (the notification started it, or it reconnected) learns

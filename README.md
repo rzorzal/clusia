@@ -83,11 +83,13 @@ cargo run --release -p clusia -- install
 
 **Your review activity.** Home's heatmap counts every review you submitted on GitHub over the last 6 months, wherever you wrote it: days with a review published with Clúsia are full green, days whose reviews were all done elsewhere a lighter green, and hovering a day reads like *Dec 12 · 3 reviews · 2 via Clúsia*. **Reviews this week** shows the total with Clúsia's share beneath, the line under the heatmap gives Clúsia's share over the 6 months, and **Average time to review** stays Clúsia's own (only Clúsia knows when you first opened a review). The history is one read-only GraphQL query (your `contributionsCollection`'s pull request reviews) made after a sync at most every 15 minutes, or every poll interval when that is longer, and kept in `review_history.json`; nothing is written to GitHub and no marker is added to your reviews. A review counts as *via Clúsia* when its URL matches one Clúsia published. Until the history arrives (first sync, offline or signed out) Home shows Clúsia's own reviews, as before. `clusia activity` prints the same split.
 
+**What the agent spent.** Every chat, check, audit, diagram, Story and test turn runs on your own agent account, so Clúsia keeps a meter: turns, tokens and cost for each turn, each review and each week (this week since Monday, and the last 7 days). The numbers are only the ones your agent reports. Claude Code reports tokens and cost, Codex reports tokens, and a custom command reports nothing yet; a number that was not reported shows as *not reported*, never as zero, and no price is estimated. The review's Agent panel shows what that review spent, Config › Harness and the tray show the week, and `clusia usage [--review owner/repo#n]` prints the week and each turn of a review. The log is `usage.jsonl` in Clúsia's folder.
+
 <p align="center"><img src="docs/assets/sp1-m4-popover.png" alt="The Clúsia menu bar popover in light and dark mode: activity heatmap, counters, search, repository chips and paginated pull request lists" width="640"></p>
 
 ## Everyday commands
 
-Commands that talk to the daemon start it when it is not running; `daemon status`, `daemon stop`, `install` and `uninstall` do not. `clusia --help` lists the rest (`sync`, `worktree`, `activity`, `review status|note|edit|rm|close|discard`). Add `--json` for machine-readable output.
+Commands that talk to the daemon start it when it is not running; `daemon status`, `daemon stop`, `install` and `uninstall` do not. `clusia --help` lists the rest (`sync`, `worktree`, `activity`, `usage`, `review status|note|edit|rm|close|discard`). Add `--json` for machine-readable output.
 
 | Command | What it does |
 |---|---|

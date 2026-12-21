@@ -256,6 +256,11 @@ impl Paths {
         self.root.join("activity.jsonl")
     }
 
+    /// What each agent turn spent, one JSON line per turn.
+    pub fn usage_file(&self) -> PathBuf {
+        self.root.join("usage.jsonl")
+    }
+
     /// The user's reviews on GitHub, kept between syncs for the heatmap.
     pub fn review_history_file(&self) -> PathBuf {
         self.root.join("review_history.json")

@@ -38,6 +38,7 @@ struct Refresh {
     reviews: bool,
     activity: bool,
     inbox: bool,
+    usage: bool,
     /// A `lists.*` config event arrived: the UI hears about it even when nothing changed,
     /// so a write echoed back to the last snapshot's value still clears its pending state.
     preferences: bool,
@@ -49,6 +50,7 @@ impl Refresh {
         self.reviews |= other.reviews;
         self.activity |= other.activity;
         self.inbox |= other.inbox;
+        self.usage |= other.usage;
         self.preferences |= other.preferences;
     }
 }
@@ -87,6 +89,10 @@ fn refresh_for(event: Event, snap: &mut Snapshot, send: &impl Fn(Update)) -> Ref
         },
         Event::ActivityChanged => Refresh {
             activity: true,
+            ..Refresh::default()
+        },
+        Event::UsageChanged { .. } => Refresh {
+            usage: true,
             ..Refresh::default()
         },
         Event::SyncChanged(status) => {
@@ -236,6 +242,7 @@ async fn session(
             reviews: true,
             activity: true,
             inbox: true,
+            usage: true,
             ..Refresh::default()
         },
     )
@@ -373,6 +380,11 @@ async fn fetch(client: &mut Client, snap: &mut Snapshot, what: Refresh) -> Resul
         && let Reply::Activity(activity) = request(client, Command::GetActivity).await?
     {
         snap.activity = Some(activity);
+    }
+    if what.usage
+        && let Reply::Usage(usage) = request(client, Command::GetUsage { pr: None }).await?
+    {
+        snap.usage = Some(usage);
     }
     if what.inbox
         && let Reply::Inbox(items) = request(client, Command::GetInbox).await?

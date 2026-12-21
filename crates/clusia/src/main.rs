@@ -17,6 +17,7 @@ mod spawn;
 mod story;
 mod system_cmd;
 mod tests_cmd;
+mod usage_cmd;
 
 use std::process::ExitCode;
 

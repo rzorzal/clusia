@@ -36,6 +36,7 @@ pub mod tabs;
 pub mod testkit;
 pub mod tests;
 pub mod time;
+pub mod usage;
 
 pub use activity::{
     Activity, ActivityKind, ActivitySummary, DayCount, HistoryStats, ReviewHistory,

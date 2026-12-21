@@ -42,6 +42,8 @@ pub enum Scene {
     ConfigAppearance,
     AgentChat,
     ConfigHarness,
+    /// Config › Harness scrolled to *What the agent spent*.
+    ConfigHarnessUsage,
     Permission,
     Security,
     Audits,
@@ -403,6 +405,7 @@ mod tests {
             ("config-about", Scene::ConfigAbout),
             ("agent-chat", Scene::AgentChat),
             ("config-harness", Scene::ConfigHarness),
+            ("config-harness-usage", Scene::ConfigHarnessUsage),
             ("permission", Scene::Permission),
             ("security", Scene::Security),
             ("audits", Scene::Audits),

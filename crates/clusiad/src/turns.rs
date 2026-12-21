@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use clusia_core::PrRef;
 use clusia_core::config::{Harness, HarnessKind};
+use clusia_core::usage::TurnUsage;
 use clusia_harness::{
     Agent, AgentEvent, BridgeSpec, ClaudeCode, ParseState, SessionArg, TurnSpec, parse_line,
 };
@@ -266,6 +267,47 @@ pub(crate) trait TurnSink: Send {
     fn saw_final(&self) -> bool;
     /// An error was reported, by the program or by the turn.
     fn failed(&self) -> bool;
+    /// What the harness said the turn spent. Only `run`'s own meter keeps it.
+    fn usage(&mut self, _usage: TurnUsage) {}
+}
+
+/// Passes everything on to the sink of whoever runs the turn, and keeps for the usage meter
+/// whether the program started and what the harness said it spent.
+struct Metered<'a> {
+    inner: &'a mut dyn TurnSink,
+    started: bool,
+    usage: Option<TurnUsage>,
+}
+
+impl TurnSink for Metered<'_> {
+    fn waiting(&mut self) {
+        self.inner.waiting();
+    }
+    fn started(&mut self) {
+        self.started = true;
+        self.inner.started();
+    }
+    fn event<'a>(&'a mut self, event: AgentEvent) -> Boxed<'a> {
+        self.inner.event(event)
+    }
+    fn error(&mut self, kind: AgentErrorKind, message: String) {
+        self.inner.error(kind, message);
+    }
+    fn release(&mut self) {
+        self.inner.release();
+    }
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+    fn saw_final(&self) -> bool {
+        self.inner.saw_final()
+    }
+    fn failed(&self) -> bool {
+        self.inner.failed()
+    }
+    fn usage(&mut self, usage: TurnUsage) {
+        self.usage = Some(usage);
+    }
 }
 
 /// Which session a turn runs in.
@@ -331,7 +373,8 @@ async fn wait_for_place(
 
 /// Runs one turn: waits for a place, starts the program, hands its output to `sink` and ends
 /// it when it stops, when the limit passes or when asked. No process of the turn outlives this
-/// call, and whatever permission it still asked for is cancelled.
+/// call, and whatever permission it still asked for is cancelled. A turn whose program started
+/// is written to the usage meter, with what its harness said it spent.
 pub(crate) async fn run(shared: &Arc<Shared>, run: TurnRun, sink: &mut dyn TurnSink) -> TurnEnd {
     let TurnRun {
         pr,
@@ -362,18 +405,29 @@ pub(crate) async fn run(shared: &Arc<Shared>, run: TurnRun, sink: &mut dyn TurnS
     if origin != TurnOrigin::Chat {
         shared.sessions.register_check(&pr, turn, origin);
     }
+    let harness = harness_for(shared, &pr).await;
+    let mut metered = Metered {
+        inner: sink,
+        started: false,
+        usage: None,
+    };
     let end = execute(
         shared,
         &pr,
         turn,
+        &harness,
         prompt,
         fresh_prompt,
         session,
         limit,
         &stop,
-        sink,
+        &mut metered,
     )
     .await;
+    if metered.started {
+        let usage = metered.usage.unwrap_or_default();
+        crate::usage::record(shared, &pr, turn, origin, harness.kind, usage).await;
+    }
     // Whatever the turn was still asking, it asks no more.
     crate::permissions::cancel_turn(shared, &pr, turn).await;
     if origin != TurnOrigin::Chat {
@@ -387,6 +441,7 @@ async fn execute(
     shared: &Arc<Shared>,
     pr: &PrRef,
     turn: u64,
+    harness: &Harness,
     prompt: String,
     fresh_prompt: Option<String>,
     session: SessionSource,
@@ -394,13 +449,12 @@ async fn execute(
     stop: &Arc<Stop>,
     sink: &mut dyn TurnSink,
 ) -> TurnEnd {
-    let harness = harness_for(shared, pr).await;
     if harness.kind == HarnessKind::Custom {
         return execute_custom(
             shared,
             pr,
             turn,
-            &harness,
+            harness,
             prompt,
             fresh_prompt,
             session,
@@ -470,7 +524,7 @@ async fn execute(
         harness.program.as_deref(),
     );
     let spec = TurnSpec {
-        program: program_path(shared, &harness),
+        program: program_path(shared, harness),
         prompt,
         cwd: cwd.clone(),
         session,
@@ -538,6 +592,9 @@ async fn execute(
     };
     // The turn is over for the agent: nobody is left to hear an answer.
     crate::permissions::cancel_turn(shared, pr, turn).await;
+    if let Some(usage) = parse.usage() {
+        sink.usage(usage);
+    }
     let tail = |task: tokio::task::JoinHandle<String>| async move {
         tokio::time::timeout(Duration::from_secs(1), task)
             .await

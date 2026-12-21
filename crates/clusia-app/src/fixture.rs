@@ -203,7 +203,68 @@ pub fn demo(now: i64) -> Snapshot {
         harnesses: None,
         lists_loaded: true,
         daemon_version: "demo".into(),
+        usage: Some(clusia_core::usage::summarize(
+            &demo_usage(now),
+            None,
+            now,
+            0,
+        )),
+        review_usage: [(
+            demo_pr(),
+            clusia_core::usage::UsageTotals::of(
+                demo_usage(now).iter().filter(|r| r.pr == demo_pr()),
+            ),
+        )]
+        .into(),
+        usage_stale: Default::default(),
     }
+}
+
+/// A week of agent turns: the demo review's chat, checks and diagrams, and other reviews'.
+pub fn demo_usage(now: i64) -> Vec<clusia_core::usage::UsageRecord> {
+    use clusia_core::config::HarnessKind;
+    use clusia_core::usage::{TokenCounts, TurnOrigin, UsageRecord};
+    let other = PrRef::new("rzorzal", "clusia", 98).expect("valid demo ref");
+    let turns = [
+        (TurnOrigin::Chat, 600, 18_000, 1_900, 0.21),
+        (TurnOrigin::Security, 1_800, 42_000, 3_400, 0.38),
+        (TurnOrigin::Audit, 1_900, 39_500, 2_800, 0.33),
+        (TurnOrigin::Diagrams, 2_400, 55_000, 6_100, 0.52),
+        (TurnOrigin::Chat, 3_000, 21_000, 1_200, 0.17),
+    ];
+    let mut records: Vec<UsageRecord> = turns
+        .iter()
+        .enumerate()
+        .map(|(i, (origin, ago, cached, output, cost))| UsageRecord {
+            at: now - ago,
+            pr: demo_pr(),
+            turn: i as u64 + 1,
+            origin: *origin,
+            agent: HarnessKind::ClaudeCode,
+            tokens: Some(TokenCounts {
+                input: 900,
+                output: *output,
+                cache_read: *cached,
+                cache_write: 2_000,
+            }),
+            cost_usd: Some(*cost),
+        })
+        .collect();
+    records.extend((0..9).map(|i| UsageRecord {
+        at: now - 86_400 - i * 7_200,
+        pr: other.clone(),
+        turn: i as u64 + 1,
+        origin: TurnOrigin::Chat,
+        agent: HarnessKind::ClaudeCode,
+        tokens: Some(TokenCounts {
+            input: 700,
+            output: 1_500,
+            cache_read: 30_000,
+            cache_write: 1_000,
+        }),
+        cost_usd: Some(0.16),
+    }));
+    records
 }
 
 /// What the first-run screen shows in demo mode (mockup `FirstRun.png`).

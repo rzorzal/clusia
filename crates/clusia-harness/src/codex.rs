@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use clusia_core::usage::{TokenCounts, TurnUsage};
 use clusia_protocol::AgentErrorKind;
 use serde_json::{Value, json};
 
@@ -189,6 +190,12 @@ pub enum Note {
     },
     /// An error the turn does not recover from.
     Error(String),
+    /// What the thread has spent (`thread/tokenUsage/updated`): `last` is the latest model
+    /// call, `total_tokens` the thread's running total.
+    TokenUsage {
+        last: TokenCounts,
+        total_tokens: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +354,28 @@ fn note(method: &str, params: &Value) -> Option<(Option<String>, Note)> {
                 },
             ))
         }
+        "thread/tokenUsage/updated" => {
+            let usage = &params["tokenUsage"];
+            let count = |part: &Value, key: &str| part[key].as_u64().unwrap_or(0);
+            let last = &usage["last"];
+            if !last.is_object() {
+                return None;
+            }
+            // Codex counts cached input inside the input; Clúsia keeps them apart.
+            let cached = count(last, "cachedInputTokens");
+            Some((
+                None,
+                Note::TokenUsage {
+                    last: TokenCounts {
+                        input: count(last, "inputTokens").saturating_sub(cached),
+                        output: count(last, "outputTokens"),
+                        cache_read: cached,
+                        cache_write: 0,
+                    },
+                    total_tokens: count(&usage["total"], "totalTokens"),
+                },
+            ))
+        }
         "error" => {
             if params["willRetry"].as_bool() == Some(true) {
                 return None;
@@ -422,6 +451,10 @@ pub struct CodexTurn {
     announced: Vec<String>,
     paths: HashMap<String, Vec<String>>,
     errored: bool,
+    /// The tokens of this turn's model calls so far.
+    tokens: Option<TokenCounts>,
+    /// The thread's running total at the last update counted.
+    counted_total: Option<u64>,
 }
 
 impl CodexTurn {
@@ -437,7 +470,17 @@ impl CodexTurn {
             announced: Vec::new(),
             paths: HashMap::new(),
             errored: false,
+            tokens: None,
+            counted_total: None,
         }
+    }
+
+    /// The tokens Codex reported for this turn. Codex reports no cost.
+    pub fn usage(&self) -> Option<TurnUsage> {
+        self.tokens.map(|tokens| TurnUsage {
+            tokens: Some(tokens),
+            cost_usd: None,
+        })
     }
 
     /// The events `note` makes. `thread/started`, `turn/started` and an interrupted turn make
@@ -458,6 +501,15 @@ impl CodexTurn {
             Note::ItemStarted(info) => self.item_started(info),
             Note::ItemCompleted(info) => self.item_completed(info),
             Note::TurnCompleted { status, error } => self.turn_completed(status, error),
+            Note::TokenUsage { last, total_tokens } => {
+                // The same update comes again when only the rate limits changed: a running
+                // total that did not move adds nothing.
+                if self.counted_total != Some(total_tokens) {
+                    self.counted_total = Some(total_tokens);
+                    self.tokens.get_or_insert_default().add(&last);
+                }
+                Vec::new()
+            }
             Note::Error(_) if self.errored => Vec::new(),
             Note::Error(message) => {
                 self.errored = true;
@@ -668,6 +720,52 @@ mod tests {
         let fork = thread_fork(3, "thr-1", &params());
         assert_eq!(fork["method"], "thread/fork");
         assert_eq!(fork["params"], expected(json!({ "threadId": "thr-1" })));
+    }
+
+    fn token_line(input: u64, cached: u64, output: u64, total: u64) -> String {
+        serde_json::json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": total },
+                    "last": {
+                        "inputTokens": input,
+                        "cachedInputTokens": cached,
+                        "outputTokens": output,
+                        "reasoningOutputTokens": 0,
+                        "totalTokens": input + output,
+                    },
+                },
+            },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_turn_adds_up_the_tokens_of_its_model_calls_once_each() {
+        let mut turn = CodexTurn::new(PathBuf::from("/tmp/acme-widgets"));
+        assert_eq!(turn.usage(), None, "nothing reported yet");
+        let lines = [
+            token_line(1_000, 800, 50, 5_050),
+            // The same running total again: only the rate limits changed.
+            token_line(1_000, 800, 50, 5_050),
+            token_line(2_000, 1_500, 70, 7_120),
+        ];
+        assert!(events(&mut turn, &lines).is_empty());
+        assert_eq!(
+            turn.usage(),
+            Some(TurnUsage {
+                tokens: Some(TokenCounts {
+                    input: 700,
+                    output: 120,
+                    cache_read: 2_300,
+                    cache_write: 0,
+                }),
+                cost_usd: None,
+            })
+        );
     }
 
     #[test]

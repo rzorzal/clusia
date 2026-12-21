@@ -983,6 +983,10 @@ pub(crate) async fn run_turn(
     let ending = loop {
         tokio::select! {
             routed = notes.recv() => match routed {
+                Some(Routed::Note(note @ Note::TokenUsage { .. })) => {
+                    // What an interrupted turn spent still counts.
+                    fold.on(note);
+                }
                 Some(Routed::Note(note)) => {
                     let completed = matches!(note, Note::TurnCompleted { .. });
                     if let Some(cause) = interrupted {
@@ -1043,6 +1047,9 @@ pub(crate) async fn run_turn(
     // The turn is over for the agent: nobody is left to hear an answer.
     crate::permissions::cancel_turn(shared, pr, turn).await;
     settle_answers(&mut asked).await;
+    if let Some(usage) = fold.usage() {
+        sink.usage(usage);
+    }
     let (said_result, had_failed) = (sink.saw_final(), sink.failed());
     match ending {
         Ending::Completed => {

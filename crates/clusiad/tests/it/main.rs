@@ -47,5 +47,6 @@ mod tests_wire;
 mod threads;
 mod token_cache;
 mod tray;
+mod usage;
 mod window;
 mod worktrees;

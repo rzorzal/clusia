@@ -45,6 +45,7 @@ mod tabs;
 mod tests;
 mod tray;
 mod turns;
+mod usage;
 mod worktrees;
 
 pub use bridge::run_permission_bridge;

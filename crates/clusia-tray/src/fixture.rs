@@ -1,6 +1,7 @@
 //! Demo data for `--render` (generic and `rzorzal/*` only).
 
-use clusia_core::config::EventKind;
+use clusia_core::config::{EventKind, HarnessKind};
+use clusia_core::usage::{TokenCounts, TurnOrigin, UsageRecord, summarize};
 use clusia_core::{
     ActivitySummary, Attention, DayCount, Lists, MyVerdict, PrRef, PrSummary, ReviewState,
 };
@@ -156,5 +157,32 @@ pub fn demo(now: i64) -> Snapshot {
             at: now - 300,
             seen: false,
         }],
+        usage: Some(demo_usage(now)),
     }
+}
+
+/// A week of agent turns: a few reviews' chats, checks and diagrams.
+fn demo_usage(now: i64) -> clusia_core::usage::UsageSummary {
+    let pr = PrRef {
+        owner: "rzorzal".into(),
+        repo: "clusia".into(),
+        number: 123,
+    };
+    let records: Vec<UsageRecord> = (0..14u64)
+        .map(|i| UsageRecord {
+            at: now - 600 - i as i64 * 3_600,
+            pr: pr.clone(),
+            turn: i + 1,
+            origin: [TurnOrigin::Chat, TurnOrigin::Security, TurnOrigin::Diagrams][i as usize % 3],
+            agent: HarnessKind::ClaudeCode,
+            tokens: Some(TokenCounts {
+                input: 1_200,
+                output: 2_400,
+                cache_read: 80_000,
+                cache_write: 4_000,
+            }),
+            cost_usd: Some(0.22),
+        })
+        .collect();
+    summarize(&records, None, now, 0)
 }

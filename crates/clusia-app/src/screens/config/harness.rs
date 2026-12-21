@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, observe};
 use clusia_core::checks::AuditArea;
 use clusia_core::config::{Harness, HarnessKind, OnOpen};
+use clusia_core::usage::UsageSummary;
 use clusia_harness::Agent;
 use clusia_protocol::ProbeResult;
 
@@ -107,6 +108,8 @@ pub struct HarnessView {
     pub areas_error: Option<String>,
     /// The add/edit form, when it is open.
     pub form: Option<areas::AreaForm>,
+    /// What the agent spent this week; `None` until the daemon has answered.
+    pub usage: Option<UsageSummary>,
 }
 
 /// What the four *When I open a review* checkboxes show.
@@ -346,6 +349,7 @@ pub fn view(
         areas: h.audit_areas.clone(),
         areas_error: refusal(areas::AREAS_KEY),
         form: None,
+        usage: snap.usage.clone(),
     }
 }
 
@@ -661,6 +665,7 @@ pub fn build(p: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &HarnessView) {
         &v.permission_timeout_error,
     );
     probe_row(p, fonts, &v.probe, &v.name);
+    usage_group(p, fonts, v);
     super::heading(p, fonts, "When new commits arrive on a saved review");
     p.spawn(Node {
         flex_direction: FlexDirection::Column,
@@ -704,6 +709,38 @@ pub fn build(p: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &HarnessView) {
     }
     areas::build(p, fonts, &v.name, &v.areas, &v.areas_error, &v.form);
 }
+
+/// The note under *What the agent spent*.
+pub const USAGE_NOTE: &str = "Counted from what the agent reports for each turn: chats, checks, diagrams, the Story and the tests. Cost appears only when the agent reports it; Clúsia never estimates a price.";
+
+/// *What the agent spent*: this calendar week and the last seven days, every review together.
+fn usage_group(p: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &HarnessView) {
+    super::heading(p, fonts, "What the agent spent");
+    let (week, seven) = match &v.usage {
+        Some(usage) => (usage.this_week.line(), usage.last_7_days.line()),
+        None => ("…".to_string(), "…".to_string()),
+    };
+    for (label, line, hint) in [
+        ("This week", week, "Since Monday"),
+        ("Last 7 days", seven, ""),
+    ] {
+        row(
+            p,
+            fonts,
+            label,
+            |r| {
+                r.spawn((text(fonts, line, Type::BODY), UsageLine));
+            },
+            hint,
+            None,
+        );
+    }
+    p.spawn(wrapped_text(fonts, USAGE_NOTE, Type::META));
+}
+
+/// A line of *What the agent spent*.
+#[derive(Component, Debug)]
+pub struct UsageLine;
 
 /// *What the agent may do without asking*: Clúsia's rules for Claude Code and Codex. A custom
 /// command has none of them, so the page leaves the group out.

@@ -283,6 +283,17 @@ pub fn layout(view: &TrayView) -> Layout {
     }
     y += COUNTER_H + 14.0;
 
+    // What the agent spent this week, under the counters.
+    if !view.usage_line.is_empty() {
+        l.shapes.push(text(
+            Rect::new(PAD, y - 6.0, inner, 16.0),
+            &view.usage_line,
+            Style::Meta,
+            Ink::Secondary,
+        ));
+        y += 18.0;
+    }
+
     // Search: the native field sits here (offscreen renders draw a placeholder instead).
     l.search = Some(Rect::new(PAD, y, inner, SEARCH_H));
     y += SEARCH_H + 10.0;
