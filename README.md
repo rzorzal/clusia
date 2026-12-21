@@ -48,6 +48,8 @@ What to know first:
 
 Progress is tracked on the [project board](https://github.com/users/rzorzal/projects/1) and in the [milestone issues](https://github.com/rzorzal/clusia/issues?q=is%3Aissue+is%3Aopen+label%3Amilestone).
 
+<p align="center"><img src="docs/assets/clusia-tour.gif" alt="A short tour: Look first ranks the risky changes, the agent checks security, the PR's tests run isolated, the PR's system starts, a load test compares the PR with main, and the usage meter shows what the agent spent" width="720"></p>
+
 ## Try it in 5 minutes
 
 Once Clúsia is installed (see [Install](#install)) and you are signed in to GitHub (your `gh` login works), try it on a sample pull request. Three small public repositories each have one open pull request to practise on:
