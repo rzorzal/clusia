@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use clusia_core::Paths;
 use clusia_store::atomic::write_atomic;
@@ -196,6 +197,10 @@ impl InstallOs for SystemOs {
 
     fn launchctl(&mut self, args: &[&str]) -> Result<(), InstallError> {
         run(Command::new(LAUNCHCTL).args(args)).map(|_| ())
+    }
+
+    fn pause(&mut self, how_long: Duration) {
+        std::thread::sleep(how_long);
     }
 
     fn daemon_running(&self) -> bool {

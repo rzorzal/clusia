@@ -2,6 +2,7 @@
 //! `InstallOs`, so the order and the choices are tested against a fake.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clusia_core::launch_agent;
 
@@ -51,6 +52,8 @@ pub trait InstallOs {
     /// Signs the bundle with `identity` (`-` is ad hoc) and checks the signature.
     fn codesign(&mut self, bundle: &Path, identity: &str) -> Result<(), InstallError>;
     fn launchctl(&mut self, args: &[&str]) -> Result<(), InstallError>;
+    /// Waits, between two looks at launchd.
+    fn pause(&mut self, how_long: Duration);
     /// Whether a daemon is listening now.
     fn daemon_running(&self) -> bool;
     /// Asks a running daemon to stop.
@@ -149,7 +152,7 @@ pub fn execute(plan: &Plan, os: &mut dyn InstallOs) -> Result<Report, InstallErr
         // Asked before the bootout, which stops a daemon that launchd runs.
         daemon_was_running = os.daemon_running();
         // The old daemon runs from the old bundle: unload it and stop it before the swap.
-        let _ = os.launchctl(&["bootout", &plan.service_target()]);
+        unload(plan, os);
         os.stop_daemon();
     }
     let replaced = swap(plan, os, &mut warnings).and_then(|()| write_agent(plan, os));
@@ -157,10 +160,12 @@ pub fn execute(plan: &Plan, os: &mut dyn InstallOs) -> Result<Report, InstallErr
     if plan.launchctl {
         let mut loaded = false;
         if agent_now {
+            // launchd refuses to bootstrap a label it still holds, even one it is stopping.
+            let gone = unload(plan, os);
             let agent = plan.launch_agent.display().to_string();
             match os.launchctl(&["bootstrap", &plan.domain, &agent]) {
                 Ok(()) => loaded = true,
-                Err(e) => warnings.push(format!("launchd did not load the login agent: {e}")),
+                Err(e) => warnings.push(bootstrap_failed(plan, &e, gone)),
             }
         }
         // An agent that starts at login also starts as it loads: a second daemon started here
@@ -184,6 +189,46 @@ pub fn execute(plan: &Plan, os: &mut dyn InstallOs) -> Result<Report, InstallErr
         warnings,
         notes: plan.notes.clone(),
     })
+}
+
+/// How often, and how long, to look for launchd to let go of the job. launchd gives a job 20
+/// seconds to exit after SIGTERM before it kills it.
+const UNLOAD_POLL: Duration = Duration::from_millis(250);
+const UNLOAD_POLLS: u32 = 120;
+
+/// Unloads the job and waits until launchd has let go of it: `bootout` returns once the job is
+/// signalled, while it may still be exiting. `false` when it was still there at the end.
+fn unload(plan: &Plan, os: &mut dyn InstallOs) -> bool {
+    let target = plan.service_target();
+    // Fails when the job is not loaded, which is what is wanted.
+    let _ = os.launchctl(&["bootout", &target]);
+    for _ in 0..UNLOAD_POLLS {
+        if os.launchctl(&["print", &target]).is_err() {
+            return true;
+        }
+        os.pause(UNLOAD_POLL);
+    }
+    false
+}
+
+/// A refused bootstrap, with what it means and how to load the agent by hand.
+fn bootstrap_failed(plan: &Plan, error: &InstallError, gone: bool) -> String {
+    let target = plan.service_target();
+    let why = if gone {
+        String::new()
+    } else {
+        format!(
+            " ({target} was still loaded {} seconds after it was unloaded)",
+            (UNLOAD_POLL * UNLOAD_POLLS).as_secs()
+        )
+    };
+    format!(
+        "launchd did not load the login agent: {error}{why}. The daemon will not start at login \
+         until it is loaded; run `launchctl bootout {target}`, then `launchctl bootstrap {} {}`, \
+         or log out and back in",
+        plan.domain,
+        plan.launch_agent.display()
+    )
 }
 
 /// The `RunAtLoad` of the agent file now in place (the new one, or the old one put back).
@@ -405,7 +450,7 @@ pub fn uninstall(
         kept.push(format!("{} (not a Clúsia bundle)", plan.app.display()));
     }
     if plan.launchctl && (agent_is_ours || bundle_is_ours) {
-        let _ = os.launchctl(&["bootout", &plan.service_target()]);
+        unload(plan, os);
         os.stop_daemon();
     }
     if agent_is_ours {
@@ -455,8 +500,16 @@ mod tests {
         /// Copies into `Contents/MacOS` leave a `.cstemp` next to the binary, the way a killed
         /// codesign does.
         copies_leave_cstemp: bool,
+        /// Every bootstrap fails.
         launchctl_fails: bool,
         kickstart_fails: bool,
+        /// launchd holds the login agent's job.
+        job_loaded: bool,
+        /// How many pauses a job takes to exit once booted out.
+        job_exits_after: u32,
+        /// Pauses left until a booted-out job is gone.
+        job_exiting: Option<u32>,
+        pauses: u32,
         /// The volume cannot exchange two folders in one step.
         exchange_unsupported: bool,
         daemon_running: bool,
@@ -625,19 +678,48 @@ mod tests {
             }
             Ok(())
         }
+        /// launchd as it behaves: `bootout` returns while the job is still exiting, and
+        /// `bootstrap` refuses a label it still holds.
         fn launchctl(&mut self, args: &[&str]) -> Result<(), InstallError> {
             self.calls.push(format!("launchctl {}", args.join(" ")));
-            if args[0] == "bootout" {
-                // launchd stops the job it unloads.
-                self.daemon_running = false;
+            let not_found = || InstallError::new("Could not find service");
+            match args[0] {
+                "bootout" => {
+                    // launchd stops the job it unloads.
+                    self.daemon_running = false;
+                    if !self.job_loaded {
+                        return Err(not_found());
+                    }
+                    if self.job_exits_after == 0 {
+                        self.job_loaded = false;
+                    } else if self.job_exiting.is_none() {
+                        self.job_exiting = Some(self.job_exits_after);
+                    }
+                    Ok(())
+                }
+                "print" if self.job_loaded => Ok(()),
+                "print" => Err(not_found()),
+                "bootstrap" if self.launchctl_fails || self.job_loaded => {
+                    Err(InstallError::new("Bootstrap failed: 5: Input/output error"))
+                }
+                "bootstrap" => {
+                    self.job_loaded = true;
+                    Ok(())
+                }
+                "kickstart" if self.kickstart_fails => Err(not_found()),
+                _ => Ok(()),
             }
-            if self.launchctl_fails && args[0] == "bootstrap" {
-                return Err(InstallError::new("Bootstrap failed: 5"));
+        }
+        fn pause(&mut self, _: Duration) {
+            self.pauses += 1;
+            if let Some(left) = self.job_exiting {
+                if left <= 1 {
+                    self.job_exiting = None;
+                    self.job_loaded = false;
+                } else {
+                    self.job_exiting = Some(left - 1);
+                }
             }
-            if self.kickstart_fails && args[0] == "kickstart" {
-                return Err(InstallError::new("Could not find service"));
-            }
-            Ok(())
         }
         fn daemon_running(&self) -> bool {
             self.daemon_running
@@ -1080,6 +1162,89 @@ mod tests {
         let report = execute(&plan(&from_built(), &env()), &mut os).unwrap();
         assert!(report.warnings[0].contains("did not load the login agent"));
         assert!(os.links.contains_key(Path::new("/usr/local/bin/clusia")));
+    }
+
+    #[test]
+    fn a_reinstall_waits_for_the_old_job_to_exit_before_loading_the_new_one() {
+        let mut os = Fake::machine();
+        os.job_loaded = true;
+        os.daemon_running = true;
+        os.job_exits_after = 8;
+        let report = execute(&plan(&from_built(), &env()), &mut os).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(os.job_loaded, "the new agent is loaded");
+        assert_eq!(os.pauses, 8, "it waited for the old job, and no longer");
+        assert_eq!(
+            os.calls_starting("launchctl bootstrap").len(),
+            1,
+            "{:#?}",
+            os.calls
+        );
+        assert!(
+            os.calls_starting("start-daemon").is_empty(),
+            "launchd runs the daemon, no stray copy: {:#?}",
+            os.calls
+        );
+    }
+
+    #[test]
+    fn a_job_that_never_exits_gives_a_warning_that_says_how_to_load_the_agent() {
+        let mut os = Fake::machine();
+        os.job_loaded = true;
+        os.daemon_running = true;
+        os.job_exits_after = u32::MAX;
+        let report = execute(&plan(&from_built(), &env()), &mut os).unwrap();
+        let warning = &report.warnings[0];
+        assert!(
+            warning.contains("did not load the login agent"),
+            "{warning}"
+        );
+        assert!(warning.contains("still loaded"), "{warning}");
+        assert!(
+            warning.contains("launchctl bootout gui/501/io.github.rzorzal.clusia.daemon"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "launchctl bootstrap gui/501 /Users/maria/Library/LaunchAgents/io.github.rzorzal.clusia.daemon.plist"
+            ),
+            "{warning}"
+        );
+        assert_eq!(os.pauses, 2 * UNLOAD_POLLS, "each wait gives up");
+        assert_eq!(
+            os.calls_starting("start-daemon").len(),
+            1,
+            "the daemon still runs"
+        );
+    }
+
+    #[test]
+    fn a_fresh_install_loads_the_agent_without_waiting() {
+        let mut os = Fake::machine();
+        let report = execute(&plan(&from_built(), &env()), &mut os).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(os.job_loaded);
+        assert_eq!(os.pauses, 0);
+    }
+
+    #[test]
+    fn uninstall_waits_for_the_job_to_exit_before_removing_the_agent() {
+        let mut os = Fake::machine();
+        let p = plan(&from_built(), &env());
+        execute(&p, &mut os).unwrap();
+        os.job_exits_after = 3;
+        os.calls.clear();
+        uninstall(&p, Path::new("/Users/maria/data"), &mut os).unwrap();
+        assert!(!os.job_loaded);
+        assert_eq!(os.pauses, 3);
+        let calls = &os.calls;
+        let pos = |needle: &str| calls.iter().position(|c| c.starts_with(needle)).unwrap();
+        let last_print = calls
+            .iter()
+            .rposition(|c| c.starts_with("launchctl print"))
+            .unwrap();
+        assert!(pos("launchctl bootout") < last_print);
+        assert!(last_print < pos("rm /Users/maria/Library/LaunchAgents/"));
     }
 
     #[test]
