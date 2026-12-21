@@ -1,5 +1,6 @@
-//! `install.sh` picks Homebrew or a direct build, ends with `clusia install --from`, and
-//! only ever runs fakes here: every external program is a script on PATH that records its argv.
+//! `install.sh` downloads the latest release, or picks Homebrew or a direct build, ends with
+//! `clusia install --from`, and only ever runs fakes here: every external program is a script
+//! on PATH that records its argv.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,11 @@ impl Sandbox {
         for d in ["bin", "home", "tmp", "prefix/opt/clusia/libexec/bin"] {
             std::fs::create_dir_all(sandbox.path(d)).unwrap();
         }
-        sandbox.fake("uname", r#"echo "${FAKE_UNAME:-Darwin}""#);
+        sandbox.fake(
+            "uname",
+            r#"if [ "${1:-}" = "-m" ]; then echo "${FAKE_ARCH:-arm64}"; else echo "${FAKE_UNAME:-Darwin}"; fi"#,
+        );
+        sandbox.fake("xattr", "");
         sandbox.fake("open", "");
         sandbox.fake(
             "xcode-select",
@@ -43,14 +48,24 @@ impl Sandbox {
   list) [ -n "${FAKE_BREW_INSTALLED:-}" ] ;;
 esac"#,
         );
+        // Release downloads fail unless the test serves a release from FAKE_RELEASE, as on
+        // GitHub before the first release; anything else is the rustup installer.
         sandbox.fake(
             "curl",
-            r#"cat <<'RUSTUP'
+            r#"url="${*: -1}"; out=""; prev=""
+for a; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+case "$url" in
+  */releases/*)
+    [ -n "${FAKE_RELEASE:-}" ] && [ -f "$FAKE_RELEASE/${url##*/}" ] || exit 22
+    cp "$FAKE_RELEASE/${url##*/}" "$out" ;;
+  *) cat <<'RUSTUP'
 echo "rustup-init $*" >> "$FAKE_LOG"
 mkdir -p "$HOME/.cargo/bin"
 cp "$FAKE_BIN/cargo-real" "$HOME/.cargo/bin/cargo"
 printf 'export PATH="$HOME/.cargo/bin:$PATH"\n' > "$HOME/.cargo/env"
-RUSTUP"#,
+RUSTUP
+  ;;
+esac"#,
         );
         sandbox.write_exec(
             "bin/cargo-real",
@@ -426,4 +441,153 @@ fn the_readme_and_the_formula_lead_with_the_one_command() {
     assert!(!readme.contains("needs no admin rights"));
     let formula = include_str!("../../../../packaging/homebrew/clusia.rb");
     assert!(formula.contains("install.sh | bash"));
+}
+
+const TARBALL: &str = "clusia-macos-universal.tar.gz";
+
+impl Sandbox {
+    /// A release as the release workflow packs it, served to the fake curl from `release/`.
+    /// `sums` replaces the real SHA256SUMS when given.
+    fn release(&self, sums: Option<&str>) {
+        let pkg = self.path("pkg/clusia-0.1.0");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(self.path("release")).unwrap();
+        self.write_exec(
+            "pkg/clusia-0.1.0/clusia",
+            &format!("#!/bin/bash\n{}\n", recorder("release-clusia")),
+        );
+        let tar = Command::new("tar")
+            .arg("-czf")
+            .arg(self.path(&format!("release/{TARBALL}")))
+            .arg("-C")
+            .arg(self.path("pkg"))
+            .arg("clusia-0.1.0")
+            .status()
+            .unwrap();
+        assert!(tar.success());
+        let sums = match sums {
+            Some(sums) => sums.to_string(),
+            None => {
+                let out = Command::new("shasum")
+                    .args(["-a", "256", TARBALL])
+                    .current_dir(self.path("release"))
+                    .output()
+                    .unwrap();
+                String::from_utf8(out.stdout).unwrap()
+            }
+        };
+        std::fs::write(self.path("release/SHA256SUMS"), sums).unwrap();
+    }
+
+    fn release_env(&self) -> String {
+        self.path("release").display().to_string()
+    }
+}
+
+#[test]
+fn a_release_is_downloaded_verified_and_installed_without_building() {
+    let s = Sandbox::new();
+    s.release(None);
+    let release = s.release_env();
+    let out = s.run(&[], &[("FAKE_RELEASE", &release)]);
+    assert!(out.status.success(), "{}", text(&out));
+    let log = s.log();
+    let latest = "https://github.com/rzorzal/clusia/releases/latest/download";
+    let sums = log
+        .iter()
+        .position(|l| l.starts_with("curl ") && l.ends_with(&format!("{latest}/SHA256SUMS")))
+        .unwrap_or_else(|| panic!("no SHA256SUMS download in {log:#?}"));
+    let tarball = log
+        .iter()
+        .position(|l| l.starts_with("curl ") && l.ends_with(&format!("{latest}/{TARBALL}")))
+        .unwrap_or_else(|| panic!("no tarball download in {log:#?}"));
+    let strip = log
+        .iter()
+        .position(|l| l.starts_with("xattr -dr com.apple.quarantine "))
+        .unwrap_or_else(|| panic!("quarantine is not stripped in {log:#?}"));
+    let extracted = log[strip].rsplit(' ').next().unwrap().to_string();
+    assert!(
+        extracted.starts_with(&s.path("tmp").display().to_string())
+            && extracted.ends_with("/clusia"),
+        "only the extracted folder loses quarantine: {extracted}"
+    );
+    let (install, apps) = installed(&log, &format!("release-clusia install --from {extracted}"));
+    let open = opened(&log, &apps);
+    assert!(
+        sums < tarball && tarball < strip && strip < install && install < open,
+        "{log:#?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.starts_with("git ")
+            || l.starts_with("cargo ")
+            || l.starts_with("brew install")
+            || l.starts_with("brew upgrade")),
+        "{log:#?}"
+    );
+    assert_eq!(std::fs::read_dir(s.path("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_tarball_that_does_not_match_its_checksum_installs_nothing() {
+    let s = Sandbox::new();
+    s.release(Some(&format!("{}  {TARBALL}\n", "0".repeat(64))));
+    let release = s.release_env();
+    let out = s.run(&[], &[("FAKE_RELEASE", &release)]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("does not match its SHA-256"),
+        "{}",
+        text(&out)
+    );
+    let log = s.log();
+    assert!(
+        !log.iter().any(|l| l.contains("install --from")
+            || l.starts_with("xattr")
+            || l.starts_with("git ")
+            || l.starts_with("brew install")
+            || l.starts_with("open")),
+        "{log:#?}"
+    );
+}
+
+#[test]
+fn without_a_release_it_says_so_and_builds_from_source() {
+    let s = Sandbox::new();
+    s.remove("brew");
+    let out = s.run(&[], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("No Clúsia release"), "{}", text(&out));
+    let log = s.log();
+    index(&log, "cargo build --release");
+    assert!(!log.iter().any(|l| l.starts_with("xattr")));
+}
+
+#[test]
+fn from_source_skips_the_release_even_when_there_is_one() {
+    for (args, env) in [
+        (&["--from-source"][..], &[][..]),
+        (&[][..], &[("CLUSIA_FROM_SOURCE", "1")][..]),
+    ] {
+        let s = Sandbox::new();
+        s.release(None);
+        let release = s.release_env();
+        let mut env = env.to_vec();
+        env.push(("FAKE_RELEASE", &release));
+        let out = s.run(args, &env);
+        assert!(out.status.success(), "{}", text(&out));
+        let log = s.log();
+        index(&log, "brew install --HEAD rzorzal/clusia/clusia");
+        assert!(!log.iter().any(|l| l.contains("/releases/")), "{log:#?}");
+    }
+}
+
+#[test]
+fn a_dry_run_shows_the_download_and_the_checksum() {
+    let s = Sandbox::new();
+    let out = s.run(&["--dry-run"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains("SHA256SUMS"), "{shown}");
+    assert!(shown.contains("com.apple.quarantine"), "{shown}");
+    assert!(s.log().iter().all(|l| !l.starts_with("curl")));
 }

@@ -239,6 +239,9 @@ pub enum Command {
     /// macOS notifications: why one did not show, and a test one.
     #[command(subcommand)]
     Notifications(NotificationsCommand),
+    /// Check the install and the tools Clúsia needs, one line per check with the fix for each
+    /// failure; the exit code is 1 when a required check fails.
+    Doctor,
     /// Put Clúsia.app, the login agent and the `clusia` command in place.
     Install(InstallArgs),
     /// Remove Clúsia.app, the login agent and the `clusia` link; your data stays.

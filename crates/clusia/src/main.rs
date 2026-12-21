@@ -6,6 +6,7 @@ mod check;
 mod cli;
 mod cockpit_cmd;
 mod diagrams;
+mod doctor;
 mod harness;
 mod harness_test;
 mod install;

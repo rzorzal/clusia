@@ -19,8 +19,8 @@ use crate::cli::{
 use crate::cockpit_cmd::{CockpitFlags, CockpitWanted};
 use crate::system_cmd::SystemAction;
 use crate::{
-    agent, calls, check, diagrams, harness_test, install, notifications_cmd, revalidate, review,
-    spawn, story, system_cmd, tests_cmd,
+    agent, calls, check, diagrams, doctor, harness_test, install, notifications_cmd, revalidate,
+    review, spawn, story, system_cmd, tests_cmd,
 };
 
 /// What a successful command prints: `human` normally, `json` with `--json`.
@@ -246,6 +246,7 @@ pub async fn run(
         Command::Notifications(NotificationsCommand::Test) => {
             notifications_cmd::test(paths, home).await
         }
+        Command::Doctor => doctor::doctor(paths, json).await,
         Command::Install(args) => install_command(paths, home, &args),
         Command::Uninstall(args) => uninstall_command(paths, home, &args),
     }
