@@ -128,6 +128,10 @@ pub struct ChatDraftLink(pub PrRef);
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct ChatResize(pub PrRef);
 
+/// The line that ends the transcript and says what the agent spent in this review.
+#[derive(Component, Debug)]
+pub struct ReviewUsage;
+
 #[derive(Debug, Clone, PartialEq)]
 struct HeaderView {
     state: SessionStateKind,
@@ -173,6 +177,8 @@ struct Transcript {
     since: Option<f64>,
     /// The last line's markdown column as drawn, when the last line is an answer.
     answer: Option<Answer>,
+    /// What the line after the last one says the agent spent in this review, as drawn.
+    usage: Option<String>,
 }
 
 /// The markdown column of an answer and the blocks it was built from: its children are those
@@ -665,6 +671,7 @@ fn fill_region(
                     live: false,
                     since: None,
                     answer: None,
+                    usage: None,
                 },
             ));
             footer(p, &fonts, &pr);
@@ -908,7 +915,16 @@ fn rebuild_transcript(
             continue;
         };
         let live = chat.busy();
-        if part.built.is_some() && part.version == chat.version() && part.live == live {
+        let usage = model
+            .snapshot
+            .review_usage
+            .get(&part.pr)
+            .and_then(|totals| totals.review_line());
+        if part.built.is_some()
+            && part.version == chat.version()
+            && part.live == live
+            && part.usage == usage
+        {
             continue;
         }
         let now = time.elapsed_secs_f64();
@@ -1015,6 +1031,17 @@ fn rebuild_transcript(
             if live {
                 live_row(t, &fonts, &pr, &chat.agent_name(), since);
             }
+            // Last, after the lines: it is part of no line, so every draw puts it back.
+            if let Some(usage) = &usage {
+                t.spawn((
+                    wrapped_text(&fonts, usage.clone(), Type::META),
+                    Node {
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    ReviewUsage,
+                ));
+            }
         });
         if reuse.is_some()
             && let Some(body) = old_body
@@ -1034,6 +1061,7 @@ fn rebuild_transcript(
         part.live = live;
         part.version = chat.version();
         part.built = Some(wanted);
+        part.usage = usage;
     }
 }
 
@@ -1601,10 +1629,12 @@ mod tests {
         assert_eq!(at(toggle) + 1, at(finalize));
     }
 
-    /// The demo review, with the Agent tab selected.
+    /// The demo review, with the Agent tab selected. The review has spent nothing yet, so the
+    /// transcript holds only its lines (`usage_line_*` tests add the line that ends it).
     fn open_chat() -> App {
         let mut snap = fixture::demo(NOW);
         snap.config.harness.program = Some("/opt/homebrew/bin/claude".into());
+        snap.review_usage.clear();
         let mut app = testing::app(snap);
         testing::open_ready(&mut app, false);
         app.world_mut()
@@ -2455,6 +2485,41 @@ mod tests {
         assert_eq!(live_rows(&mut app), 1);
         run_state(&mut app, SessionStateKind::Ready);
         assert_eq!(live_rows(&mut app), 0, "the turn ended");
+    }
+
+    /// Sets what the review spent, as a `GetUsage` answer would.
+    fn spent(app: &mut App, turns: u32) {
+        let totals = clusia_core::usage::UsageTotals {
+            turns,
+            cost_reported: turns,
+            cost_usd: 0.5 * f64::from(turns),
+            ..Default::default()
+        };
+        app.world_mut()
+            .resource_mut::<Model>()
+            .snapshot
+            .review_usage
+            .insert(pr(), totals);
+        testing::settle(app);
+    }
+
+    #[test]
+    fn usage_line_ends_the_transcript_once_the_review_spent_something() {
+        let mut app = open_chat();
+        assert_eq!(
+            testing::count::<ReviewUsage>(&mut app),
+            0,
+            "nothing spent yet"
+        );
+        spent(&mut app, 2);
+        assert!(testing::shows(&mut app, "This review: 2 turns · $1.00"));
+        let line = testing::find::<ReviewUsage>(&mut app, |_| true);
+        let t = transcript(&mut app);
+        assert_eq!(app.world().get::<Children>(t).unwrap().last(), Some(&line));
+        spent(&mut app, 3);
+        assert_eq!(testing::count::<ReviewUsage>(&mut app), 1);
+        assert!(testing::shows(&mut app, "This review: 3 turns · $1.50"));
+        assert!(!testing::shows(&mut app, "This review: 2 turns"));
     }
 
     #[test]

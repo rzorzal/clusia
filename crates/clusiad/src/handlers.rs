@@ -133,6 +133,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, client: &str, cmd: Command) -> 
         }
         Command::OpenInEditor { path, line } => open_in_editor(shared, &path, line).await,
         Command::GetActivity => activity::summary(shared).await,
+        Command::GetUsage { pr } => crate::usage::summary(shared, pr.as_ref()).await,
         Command::GiphyKeyStatus => giphy::key_status(shared),
         Command::FetchMedia { url } => media::fetch(shared, &url).await,
         Command::GetProfile { login } => people::profile(shared, &login).await,

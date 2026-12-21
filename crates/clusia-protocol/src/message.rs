@@ -19,6 +19,8 @@ use clusia_core::tests::{
     Approve, DiskReport, KnownTest, StepState, TestCaseResult, TestEngineInfo, TestRun, TestScope,
     TestsView,
 };
+pub use clusia_core::usage::TurnOrigin;
+use clusia_core::usage::UsageSummary;
 use clusia_core::{
     ActivitySummary, CheckKind, CheckResult, ChecksSummary, Config, DraftItem, DraftKind,
     EventKind, FileDiff, Finding, HiddenComments, LocalBranches, LocalReview, MediaKind, OpenTabs,
@@ -201,6 +203,11 @@ pub enum Command {
     },
     ListReviews,
     GetActivity,
+    /// What the agent spent this week and, with `pr`, in that review (`Reply::Usage`).
+    GetUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<PrRef>,
+    },
     /// Ask an open window to show `target`; replies `Delivered(n)` with the number of windows
     /// that heard it (0: none is listening).
     OpenWindow {
@@ -809,6 +816,7 @@ pub enum Reply {
     WhatsNew(Vec<NewsItem>),
     Reviews(Vec<ReviewSummary>),
     Activity(ActivitySummary),
+    Usage(UsageSummary),
     Delivered(usize),
     NotificationState(NotificationState),
     Media(MediaFile),
@@ -1156,6 +1164,11 @@ pub enum Event {
     /// The user's review history from GitHub changed: `GetActivity` answers differently
     /// (topic `prs`).
     ActivityChanged,
+    /// An agent turn of `pr` ended and was added to the usage meter: `GetUsage` answers
+    /// differently (topics `agent` and `tray`).
+    UsageChanged {
+        pr: PrRef,
+    },
     /// A macOS notification for the tray to post (topic `tray`).
     Notify {
         id: String,
@@ -1803,45 +1816,6 @@ pub struct PermissionRequest {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "TurnOrigin::is_chat")]
     pub origin: TurnOrigin,
-}
-
-/// Who runs a turn of the agent: the review chat, one of the two checks, the revalidation, the
-/// drawing of diagrams, the writing of the Story, the recipe or the cases of the tests, or the
-/// scenarios, the benchmark or the QA copilot of the cockpit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnOrigin {
-    #[default]
-    Chat,
-    Security,
-    Audit,
-    Revalidation,
-    Diagrams,
-    Story,
-    Recipe,
-    Cases,
-    Scenarios,
-    Bench,
-    Copilot,
-    /// The endpoints turn of the system.
-    System,
-    /// The load tests turn of the cockpit.
-    Load,
-}
-
-impl TurnOrigin {
-    pub fn is_chat(&self) -> bool {
-        *self == TurnOrigin::Chat
-    }
-}
-
-impl From<CheckKind> for TurnOrigin {
-    fn from(kind: CheckKind) -> Self {
-        match kind {
-            CheckKind::Security => TurnOrigin::Security,
-            CheckKind::Audit => TurnOrigin::Audit,
-        }
-    }
 }
 
 /// Where one check of a review stands.
@@ -2779,6 +2753,8 @@ mod tests {
             Command::MarkSeen { pr: acme7() },
             Command::ListReviews,
             Command::GetActivity,
+            Command::GetUsage { pr: None },
+            Command::GetUsage { pr: Some(acme7()) },
         ] {
             round_trip(ClientMessage::Request { id: 1, cmd });
         }
@@ -2817,6 +2793,7 @@ mod tests {
                 items: 2,
                 updated_at: 9,
             }]),
+            Reply::Usage(UsageSummary::default()),
             Reply::Activity(clusia_core::ActivitySummary {
                 heatmap: vec![],
                 published_this_week: 0,
@@ -3204,6 +3181,7 @@ mod tests {
         }));
         round_trip(Event::GiphyKeyChanged);
         round_trip(Event::ActivityChanged);
+        round_trip(Event::UsageChanged { pr: acme7() });
     }
 
     #[test]

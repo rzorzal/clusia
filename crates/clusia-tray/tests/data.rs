@@ -264,6 +264,7 @@ async fn snapshots_then_quit_when_the_daemon_hangs_up() {
             "GetConfig",
             "ListReviews",
             "GetActivity",
+            "GetUsage",
             "GetInbox",
             "GetSyncStatus",
             "ListPrs",
@@ -594,6 +595,22 @@ async fn an_inbox_change_refetches_only_the_inbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_turn_refetches_only_the_usage() {
+    let fake = fake();
+    let (rx, _writes) = start(fake.socket.clone());
+    snapshot(&rx);
+    snapshot(&rx);
+    fake.clear();
+    fake.event(
+        "tray",
+        Event::UsageChanged {
+            pr: "acme/widgets#7".parse().unwrap(),
+        },
+    );
+    assert_eq!(fake.wait_for(1).await, ["GetUsage"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_and_seen_become_commands() {
     let fake = fake();
     let (rx, writes) = start(fake.socket.clone());
@@ -652,6 +669,7 @@ async fn opening_the_app_installs_a_missing_login_agent() {
             "SetStartAtLogin",
             "ListReviews",
             "GetActivity",
+            "GetUsage",
             "GetInbox",
             "GetSyncStatus",
             "ListPrs",

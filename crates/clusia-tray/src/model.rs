@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use clusia_core::time::parse_rfc3339;
+use clusia_core::usage::UsageSummary;
 use clusia_core::{ActivitySummary, ListSort, Lists, PrSummary, ReviewState};
 use clusia_protocol::message::InboxItem;
 use clusia_protocol::{ReviewSummary, SyncState, SyncStatus};
@@ -47,6 +48,8 @@ pub struct Snapshot {
     pub lists: Lists,
     /// The daemon's notification inbox, newest first.
     pub inbox: Vec<InboxItem>,
+    /// What the agent spent this week; `None` until the daemon has answered.
+    pub usage: Option<UsageSummary>,
 }
 
 impl Default for Snapshot {
@@ -62,6 +65,7 @@ impl Default for Snapshot {
             lists_loaded: false,
             lists: Lists::default(),
             inbox: Vec::new(),
+            usage: None,
         }
     }
 }
@@ -111,6 +115,8 @@ pub struct TrayView {
     /// Heatmap levels 0–4, oldest day first (empty before activity arrives).
     pub heat: Vec<u8>,
     pub week_label: String,
+    /// What the agent spent this week, one line; empty before the daemon answers.
+    pub usage_line: String,
     /// A refresh is running.
     pub syncing: bool,
     pub paused: bool,
@@ -360,6 +366,11 @@ impl TrayModel {
                             .map_or(a.published_this_week, |h| h.this_week),
                     )
                 })
+                .unwrap_or_default(),
+            usage_line: s
+                .usage
+                .as_ref()
+                .map(UsageSummary::tray_line)
                 .unwrap_or_default(),
             syncing: self.refreshing,
             paused: self.is_paused(),
@@ -902,6 +913,22 @@ mod tests {
         assert_eq!(v.heat, vec![0, 4]);
         assert_eq!(v.week_label, "1 review this week");
         assert_eq!(week_label(12), "12 reviews this week");
+    }
+
+    #[test]
+    fn the_week_of_agent_usage_is_one_line_once_the_daemon_answers() {
+        let mut m = TrayModel::new(false);
+        m.apply(snap(vec![]));
+        assert_eq!(m.view(NOW).usage_line, "");
+        let mut usage = UsageSummary::default();
+        usage.this_week.turns = 3;
+        usage.this_week.cost_reported = 3;
+        usage.this_week.cost_usd = 0.6;
+        m.apply(Snapshot {
+            usage: Some(usage),
+            ..snap(vec![])
+        });
+        assert_eq!(m.view(NOW).usage_line, "Agent this week: 3 turns · $0.60");
     }
 
     fn many(n: u64) -> Vec<PrSummary> {

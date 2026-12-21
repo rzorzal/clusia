@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use clusia_core::usage::{TokenCounts, TurnUsage};
 use clusia_protocol::AgentErrorKind;
 
 use crate::Agent;
@@ -46,6 +47,8 @@ pub struct ParseState {
     /// Tool calls waiting for their result: id -> (what to show, what was asked).
     pending: HashMap<String, (String, String)>,
     denied: HashSet<String>,
+    /// What the result line said the turn spent.
+    usage: Option<TurnUsage>,
 }
 
 impl ParseState {
@@ -55,6 +58,11 @@ impl ParseState {
             root: Some(root.into()),
             ..Self::default()
         }
+    }
+
+    /// The tokens and cost the result line reported, if it reported any.
+    pub fn usage(&self) -> Option<TurnUsage> {
+        self.usage
     }
 }
 
@@ -197,6 +205,7 @@ fn user(value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
 
 fn result(value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
     let mut events = Vec::new();
+    state.usage = reported_usage(value);
     let text = str_of(value, "result");
     let failed = value.get("is_error").and_then(Value::as_bool) == Some(true)
         || value
@@ -244,6 +253,33 @@ fn result(value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
         is_error: false,
     });
     events
+}
+
+/// The `usage` and `total_cost_usd` of a result line, failed or not; `None` when it has
+/// neither. A count that is missing is zero only when the line has others beside it.
+fn reported_usage(value: &Value) -> Option<TurnUsage> {
+    let usage = value.get("usage").filter(|u| u.is_object());
+    let count = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+    let keys = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ];
+    let tokens = keys
+        .iter()
+        .any(|key| count(key).is_some())
+        .then(|| TokenCounts {
+            input: count("input_tokens").unwrap_or(0),
+            output: count("output_tokens").unwrap_or(0),
+            cache_read: count("cache_read_input_tokens").unwrap_or(0),
+            cache_write: count("cache_creation_input_tokens").unwrap_or(0),
+        });
+    let cost_usd = value
+        .get("total_cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
+    (tokens.is_some() || cost_usd.is_some()).then_some(TurnUsage { tokens, cost_usd })
 }
 
 /// The text of a `tool_result` block, whose content is a string or a list of text blocks.
@@ -708,5 +744,49 @@ mod tests {
         let cut = show(block("Bash", serde_json::json!({"command": long})));
         assert_eq!(cut.chars().count(), 201);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn the_result_line_reports_the_tokens_and_cost_of_the_turn() {
+        let mut state = ParseState::default();
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"result":"Done.","total_cost_usd":0.0421,"usage":{"input_tokens":12,"cache_creation_input_tokens":3000,"cache_read_input_tokens":96000,"output_tokens":850,"server_tool_use":{"web_search_requests":0}}}"#;
+        parse_line(line, &mut state);
+        assert_eq!(
+            state.usage(),
+            Some(TurnUsage {
+                tokens: Some(TokenCounts {
+                    input: 12,
+                    output: 850,
+                    cache_read: 96_000,
+                    cache_write: 3_000,
+                }),
+                cost_usd: Some(0.0421),
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_still_reports_what_it_spent() {
+        let mut state = ParseState::default();
+        let line = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"","usage":{"input_tokens":40,"output_tokens":2}}"#;
+        parse_line(line, &mut state);
+        let usage = state.usage().expect("reported");
+        assert_eq!(usage.tokens.map(|t| t.input), Some(40));
+        assert_eq!(usage.cost_usd, None, "no price is guessed");
+    }
+
+    #[test]
+    fn a_result_without_usage_or_cost_reports_nothing() {
+        let mut state = ParseState::default();
+        for line in include_str!("../tests/fixtures/usage_limit.jsonl").lines() {
+            parse_line(line, &mut state);
+        }
+        assert_eq!(state.usage(), None);
+        let mut state = ParseState::default();
+        parse_line(
+            r#"{"type":"result","subtype":"success","result":"x","total_cost_usd":-1,"usage":"none"}"#,
+            &mut state,
+        );
+        assert_eq!(state.usage(), None, "a cost below zero is not a cost");
     }
 }

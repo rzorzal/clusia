@@ -69,7 +69,7 @@ impl LocalTime {
 }
 
 /// Seconds east of UTC the machine's time zone is at `ts`; 0 when the zone cannot be read.
-fn local_utc_offset(ts: i64) -> i64 {
+pub fn local_utc_offset(ts: i64) -> i64 {
     let t: libc::time_t = ts;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: `t` and `tm` are valid for the call; `localtime_r` fills `tm` and returns null

@@ -112,6 +112,7 @@ pub async fn run(
         Command::Branches { path } => crate::branches::branches(paths, home, path.as_deref()).await,
         Command::Review(cmd) => review::run(paths, home, cmd).await,
         Command::Activity => review::activity(paths, home).await,
+        Command::Usage { review } => crate::usage_cmd::usage(paths, home, review.as_deref()).await,
         Command::Ask { pr, text } => agent::ask(paths, home, &pr, &text, json).await,
         Command::Check {
             pr,

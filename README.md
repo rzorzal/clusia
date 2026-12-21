@@ -144,7 +144,7 @@ cargo run --release -p clusia -- install
 |---|---|
 | **[Running the change](docs/run-the-change.md)** | The Tests tab, Run Function tests, the QA cockpit (scenarios, benchmarks, main), starting the system, and load tests against main. What you approve, the isolation and its limits. |
 | **[The agent](docs/agent.md)** | The chat, permissions and the sandbox, security and audits, diagrams and the 3D keyword view, Story and Calls, revalidation, Codex and custom commands. |
-| **[Home, the tray and notifications](docs/home-and-tray.md)** | What is waiting for you, your review activity, and which events notify you. |
+| **[Home, the tray and notifications](docs/home-and-tray.md)** | What is waiting for you, your review activity, what the agent spent, and which events notify you. |
 | **[Local reviews](docs/local-review.md)** | A branch on this Mac reviewed like a pull request, never sent to GitHub. |
 | **[The `clusia` command](docs/cli.md)** | Every command with its flags and exit codes. |
 | **[Troubleshooting](docs/troubleshooting.md)** | Notifications, the agent, checks, revalidation and container engines. |

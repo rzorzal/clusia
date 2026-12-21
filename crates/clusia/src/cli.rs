@@ -73,6 +73,13 @@ pub enum Command {
     Review(ReviewCommand),
     /// Your review activity: heatmap and stats.
     Activity,
+    /// What the agent spent: turns, tokens and cost (where the harness reports it), this week
+    /// and in the last seven days.
+    Usage {
+        /// Also list the turns of one review: `owner/repo#number` or a pull request URL.
+        #[arg(long, value_name = "PR")]
+        review: Option<String>,
+    },
     /// Ask the review's agent a question and stream its answer.
     Ask {
         /// `owner/repo#number` or a pull request URL.

@@ -42,6 +42,8 @@ pub enum Scene {
     ConfigAppearance,
     AgentChat,
     ConfigHarness,
+    /// Config › Harness scrolled to *What the agent spent*.
+    ConfigHarnessUsage,
     Permission,
     /// *Look here first*: the opening section of a review, ranked with its reasons.
     LookFirst,
@@ -405,6 +407,7 @@ mod tests {
             ("config-about", Scene::ConfigAbout),
             ("agent-chat", Scene::AgentChat),
             ("config-harness", Scene::ConfigHarness),
+            ("config-harness-usage", Scene::ConfigHarnessUsage),
             ("permission", Scene::Permission),
             ("look-first", Scene::LookFirst),
             ("security", Scene::Security),

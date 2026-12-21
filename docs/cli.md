@@ -2,7 +2,7 @@
 
 The CLI is a thin client of the daemon: what it does is what the window does.
 
-Commands that talk to the daemon start it when it is not running; `daemon status`, `daemon stop`, `install` and `uninstall` do not. `clusia --help` lists the rest (`sync`, `worktree`, `activity`, `review status|note|edit|rm|close|discard`). Add `--json` for machine-readable output.
+Commands that talk to the daemon start it when it is not running; `daemon status`, `daemon stop`, `install` and `uninstall` do not. `clusia --help` lists the rest (`sync`, `worktree`, `activity`, `usage`, `review status|note|edit|rm|close|discard`). Add `--json` for machine-readable output.
 
 | Command | What it does |
 |---|---|

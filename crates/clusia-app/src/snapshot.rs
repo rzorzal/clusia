@@ -1,6 +1,9 @@
 //! What the window knows from the daemon, and what each event changes.
 
-use clusia_core::{ActivitySummary, Config, PrSummary, ReviewState};
+use std::collections::{BTreeMap, BTreeSet};
+
+use clusia_core::usage::{UsageSummary, UsageTotals};
+use clusia_core::{ActivitySummary, Config, PrRef, PrSummary, ReviewState};
 use clusia_protocol::{
     AuthInfo, Event, FirstRun, Harness, PermissionStatus, ReviewSummary, SyncState, SyncStatus,
     WindowTarget,
@@ -44,6 +47,13 @@ pub struct Snapshot {
     pub daemon_version: String,
     /// Whether macOS lets the tray post notifications, as the tray last reported it.
     pub notifications_permission: PermissionStatus,
+    /// What the agent spent this week and in the last seven days; `None` until the daemon has
+    /// answered.
+    pub usage: Option<UsageSummary>,
+    /// What the agent spent in each review the window asked about.
+    pub review_usage: BTreeMap<PrRef, UsageTotals>,
+    /// Reviews whose usage changed since it was last asked for.
+    pub usage_stale: BTreeSet<PrRef>,
 }
 
 impl Snapshot {
@@ -86,6 +96,7 @@ pub struct Refresh {
     pub first_run: bool,
     pub harnesses: bool,
     pub status: bool,
+    pub usage: bool,
 }
 
 impl Refresh {
@@ -100,6 +111,7 @@ impl Refresh {
         first_run: false,
         harnesses: false,
         status: true,
+        usage: true,
     };
 
     pub fn merge(&mut self, other: Refresh) {
@@ -112,6 +124,7 @@ impl Refresh {
         self.first_run |= other.first_run;
         self.harnesses |= other.harnesses;
         self.status |= other.status;
+        self.usage |= other.usage;
     }
 
     pub fn any(self) -> bool {
@@ -124,6 +137,7 @@ impl Refresh {
             || self.first_run
             || self.harnesses
             || self.status
+            || self.usage
     }
 }
 
@@ -140,6 +154,10 @@ pub fn apply(snap: &mut Snapshot, event: Event) -> (Refresh, Option<WindowTarget
         Event::GiphyKeyChanged => r.giphy = true,
         Event::PrsUpdated { .. } => r.lists = true,
         Event::ActivityChanged => r.activity = true,
+        Event::UsageChanged { pr } => {
+            r.usage = true;
+            snap.usage_stale.insert(pr);
+        }
         Event::SyncChanged(status) => {
             r.auth = snap.sync.as_ref().map(|s| s.state) != Some(status.state);
             r.first_run = r.auth;

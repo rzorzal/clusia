@@ -103,10 +103,24 @@ fn select_code(
     *done = true;
 }
 
-/// Only the scene that shows the end of the Notifications page keeps its scroll area scrolled.
+/// Only the scenes that show the end of the Notifications page and the usage of the Harness
+/// page keep their scroll area scrolled.
 fn add_scroll(app: &mut App, scene: Scene) {
     if scene == Scene::ConfigNotificationsBottom {
         app.add_systems(Update, scroll_to_bottom);
+    }
+    if scene == Scene::ConfigHarnessUsage {
+        app.add_systems(Update, scroll_to_usage);
+    }
+}
+
+/// How far down the Harness page *What the agent spent* starts in the demo window.
+const USAGE_SCROLL: f32 = 560.0;
+
+/// Keeps the page's scroll area at *What the agent spent*.
+fn scroll_to_usage(mut areas: Query<&mut ScrollPosition, With<ScrollArea>>) {
+    for mut position in &mut areas {
+        position.y = USAGE_SCROLL;
     }
 }
 
@@ -244,7 +258,7 @@ pub(crate) fn stage_snapshot(world: &mut World, scene: Scene) {
         Scene::ConfigNotifications | Scene::ConfigNotificationsBottom => {
             set_demo_config(world, &NOTIFICATION_SETTINGS);
         }
-        Scene::ConfigHarness | Scene::ConfigFocus => {
+        Scene::ConfigHarness | Scene::ConfigHarnessUsage | Scene::ConfigFocus => {
             let areas = demo_areas();
             set_demo_config(
                 world,
@@ -907,6 +921,7 @@ pub fn stage(world: &mut World, scene: Scene) {
         Scene::ConfigTests => Some(Section::Tests),
         Scene::ConfigAppearance => Some(Section::Appearance),
         Scene::ConfigHarness
+        | Scene::ConfigHarnessUsage
         | Scene::ConfigHarnessCodex
         | Scene::ConfigHarnessCustom
         | Scene::ConfigFocus => Some(Section::Harness),
@@ -982,6 +997,7 @@ pub fn stage(world: &mut World, scene: Scene) {
         | Scene::ConfigAbout
         | Scene::ConfigAppearance
         | Scene::ConfigHarness
+        | Scene::ConfigHarnessUsage
         | Scene::ConfigHarnessCodex
         | Scene::ConfigHarnessCustom
         | Scene::ConfigFocus
@@ -1333,6 +1349,7 @@ mod tests {
             scroll_after_update(Scene::ConfigNotificationsBottom),
             f32::MAX
         );
+        assert_eq!(scroll_after_update(Scene::ConfigHarnessUsage), USAGE_SCROLL);
         for scene in [Scene::ConfigNotifications, Scene::ConfigGeneral] {
             assert_eq!(scroll_after_update(scene), 0.0, "{scene:?}");
         }
@@ -1398,6 +1415,7 @@ mod tests {
                     | Scene::ConfigAbout
                     | Scene::ConfigAppearance
                     | Scene::ConfigHarness
+                    | Scene::ConfigHarnessUsage
                     | Scene::ConfigHarnessCodex
                     | Scene::HomeFooter
                     | Scene::FirstRunCustom
@@ -1479,6 +1497,7 @@ mod tests {
                 | Scene::ConfigAbout
                 | Scene::ConfigAppearance
                 | Scene::ConfigHarness
+                | Scene::ConfigHarnessUsage
                 | Scene::ConfigHarnessCodex
                 | Scene::HomeFooter
                 | Scene::FirstRunCustom
@@ -1640,6 +1659,20 @@ mod tests {
         stage_snapshot(app.world_mut(), scene);
         testing::settle(&mut app);
         app
+    }
+
+    #[test]
+    fn the_harness_page_shows_what_the_agent_spent() {
+        let mut app = staged_outside_review(Scene::ConfigHarnessUsage);
+        for needle in [
+            "What the agent spent",
+            "This week",
+            "Last 7 days",
+            "14 turns · ",
+            "Clúsia never estimates a price",
+        ] {
+            assert!(testing::shows(&mut app, needle), "{needle}");
+        }
     }
 
     #[test]
@@ -1878,6 +1911,7 @@ mod tests {
             (Scene::ConfigAbout, Section::About),
             (Scene::ConfigAppearance, Section::Appearance),
             (Scene::ConfigHarness, Section::Harness),
+            (Scene::ConfigHarnessUsage, Section::Harness),
             (Scene::ConfigHarnessCodex, Section::Harness),
             (Scene::ConfigHarnessCustom, Section::Harness),
             (Scene::ConfigTests, Section::Tests),
@@ -2628,6 +2662,7 @@ mod tests {
     fn the_agent_chat_scene_shows_the_mockup_chat() {
         let mut app = staged(Scene::AgentChat);
         for needle in [
+            "This review: 5 turns · 205.4k tokens · $1.61",
             "Is the new lock needed at all, or would re-checking the expiry be enough?",
             "Read src/auth/store.rs and client/http.rs",
             "Searched for refresh_lock · 3 uses",

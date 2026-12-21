@@ -15,6 +15,7 @@ pub mod reviews;
 pub mod stories;
 pub mod tabs;
 pub mod test_runs;
+pub mod usage;
 
 pub use activity::{append_activity, read_activity};
 pub use agent::{load_agent_state, save_agent_state};
@@ -36,6 +37,7 @@ pub use stories::{
 };
 pub use tabs::{load_open_tabs, save_open_tabs};
 pub use test_runs::{delete_tests, load_tests, save_tests};
+pub use usage::{append_usage, read_usage};
 
 /// Seconds since the Unix epoch, for quarantine suffixes.
 pub fn now_unix() -> i64 {
