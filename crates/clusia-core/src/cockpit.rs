@@ -1020,7 +1020,9 @@ pub fn env_value_of(kind: InputKind, value: &str) -> String {
 }
 
 /// The folder name of a scenario titled `title`: its lowercase letters and digits, runs of
-/// anything else as one `-`, at most 40 characters, and `-2`, `-3`, … when `taken` has it.
+/// anything else as one `-`, at most 40 characters cut after a whole word (inside a word only
+/// when the first word is longer), and `-2`, `-3`, … when `taken` has it. Slugs are stored, so
+/// only new items get a slug made by these rules.
 pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
     let mut base = String::new();
     for c in title.to_lowercase().chars() {
@@ -1030,7 +1032,15 @@ pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
             base.push('-');
         }
     }
-    let cut: String = base.trim_matches('-').chars().take(40).collect();
+    // Every character is ASCII here, so a byte index is a character index.
+    let whole = base.trim_matches('-');
+    let cut = match whole.get(..=SLUG_MAX) {
+        None => whole,
+        Some(head) => match head.rfind('-') {
+            Some(dash) => &head[..dash],
+            None => &head[..SLUG_MAX],
+        },
+    };
     let cut = cut.trim_matches('-');
     let name = if cut.is_empty() { "scenario" } else { cut };
     if !taken.contains(name) {
@@ -1041,6 +1051,9 @@ pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or_else(|| name.to_string())
 }
+
+/// The most characters of a slug before its `-<n>`.
+const SLUG_MAX: usize = 40;
 
 /// Whether `slug` is one `scenario_slug` can make: 1 to 40 of `[a-z0-9-]` that starts and ends
 /// with a letter or digit, then maybe `-` and one or two digits.
@@ -2478,6 +2491,19 @@ mod tests {
         assert_eq!(scenario_slug("\u{202e}", &none), "scenario");
         assert_eq!(scenario_slug("", &none), "scenario");
         assert_eq!(scenario_slug(&"a".repeat(50), &none), "a".repeat(40));
+        assert_eq!(
+            scenario_slug(
+                "Mint a token for each of many clients at one quick pace",
+                &none
+            ),
+            "mint-a-token-for-each-of-many-clients-at",
+            "cut after a whole word, never inside one"
+        );
+        assert_eq!(
+            scenario_slug(&format!("{} bc", "a".repeat(40)), &none),
+            "a".repeat(40),
+            "a word that ends at the limit is whole"
+        );
         assert_eq!(
             scenario_slug(&format!("{}-b", "a".repeat(39)), &none),
             "a".repeat(39),
