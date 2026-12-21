@@ -81,6 +81,16 @@ for (const [heading, shot] of [
   });
 }
 
+test('the tour plays before the features: a muted looping video with the GIF as its fallback', () => {
+  const section = sectionWith('A review, start to finish');
+  assert.ok(html.indexOf(section) < html.indexOf('>It runs the change</h2>'));
+  const video = between(section, '<video', '</video>');
+  for (const a of ['autoplay', 'muted', 'loop', 'playsinline', 'poster="assets/clusia-tour-poster.png"']) assert.ok(video.includes(a), a);
+  assert.match(video, /aria-label="A tour of a Clúsia review[^"]+"/);
+  assert.match(video, /<source src="assets\/clusia-tour\.mp4" type="video\/mp4">/);
+  assert.match(video, /<img src="assets\/clusia-tour\.gif" width="960" height="600" alt="A tour of a Clúsia review[^"]+">/);
+});
+
 test('the way on links every feature and the screens', () => {
   const section = sectionWith('Keep exploring');
   assert.match(section, /<a [^>]*href="features\.html"[^>]*>[\s\S]*See every feature/);
@@ -179,7 +189,7 @@ test('the moon keeps clear of the headline, and the sea mirrors the sun and the 
 test('the landscape keeps passing between the panels', () => {
   const ground = between(html, '<div class="ground">', '\n</div>\n</main>');
   const order = [...ground.matchAll(/<section class="panel|<div class="strip"/g)].map((m) => (m[0].includes('strip') ? 'strip' : 'panel'));
-  assert.deepEqual(order, ['panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel']);
+  assert.deepEqual(order, ['panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel', 'strip', 'panel']);
   for (const s of ground.split('<div class="strip"').slice(1)) {
     const piece = s.slice(0, s.indexOf('\n</div>'));
     const speeds = [...piece.matchAll(/data-drift="(-?[\d.]+)"/g)].map((m) => Number(m[1]));
