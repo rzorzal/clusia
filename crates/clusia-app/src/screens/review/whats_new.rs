@@ -747,6 +747,7 @@ mod tests {
                     Ask::AgentLog { .. }
                         | Ask::GetChecks(_)
                         | Ask::GetHiddenComments(_)
+                        | Ask::GetLookFirst(_)
                         | Ask::GetDiagrams(_)
                         | Ask::GetRevalidation(_)
                 )

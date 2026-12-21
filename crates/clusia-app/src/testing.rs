@@ -657,7 +657,7 @@ pub fn open_system(
 }
 
 /// The demo app with the demo review open and ready (`fixture::demo_review` without its
-/// What's new rows, so no modal opens), and no recorded asks.
+/// What's new rows, so no modal opens) on its Diff section, and no recorded asks.
 pub fn demo_review_app() -> App {
     let mut app = app(crate::fixture::demo(NOW));
     let pr = crate::fixture::demo_pr();
@@ -665,6 +665,7 @@ pub fn demo_review_app() -> App {
         .resource_mut::<Nav>()
         .go(&WindowTarget::Review { pr: pr.clone() });
     app.update();
+    on_diff(&mut app, &pr);
     let (view, _) = crate::fixture::demo_review(NOW);
     tell(
         &mut app,
@@ -677,6 +678,14 @@ pub fn demo_review_app() -> App {
     settle(&mut app);
     recorded(&mut app);
     app
+}
+
+/// Puts the tab of `pr` on its Diff section. A newly opened review starts on Look first; the
+/// tests of the diff and its modes start from Diff.
+pub fn on_diff(app: &mut App, pr: &PrRef) {
+    if let Some(tab) = app.world_mut().resource_mut::<ReviewTabs>().0.get_mut(pr) {
+        tab.ui.section = crate::review_state::ReviewSection::Diff;
+    }
 }
 
 /// A copy of the tab of `pr`.
@@ -693,12 +702,13 @@ pub fn ready(app: &App, pr: &clusia_core::PrRef) -> Ready {
 }
 
 /// Shows `rzorzal/clusia#123` and opens it with `fixture::demo_review` (its What's new rows
-/// only when `news`), settles, and drops the asks recorded on the way.
+/// only when `news`) on its Diff section, settles, and drops the asks recorded on the way.
 pub fn open_ready(app: &mut App, news: bool) -> PrRef {
     let pr: PrRef = "rzorzal/clusia#123".parse().expect("valid ref");
     app.world_mut()
         .write_message(ShowRequested(WindowTarget::Review { pr: pr.clone() }));
     app.update();
+    on_diff(app, &pr);
     let (view, items) = fixture::demo_review(NOW);
     tell(
         app,

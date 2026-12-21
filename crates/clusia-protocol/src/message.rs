@@ -11,6 +11,7 @@ use clusia_core::functions::{
     CaseInput, CaseResult, CaseScope, CasesAsk, DriverCode, FunctionsView,
 };
 use clusia_core::load::{LoadAsk, LoadInput};
+use clusia_core::look::LookFirst;
 use clusia_core::revalidation::Revalidation;
 use clusia_core::story::{StoryVersion, StoryVersionState};
 use clusia_core::system::{LogTail, SendResult, SystemView};
@@ -584,6 +585,14 @@ pub enum Command {
         item: Option<ItemRef>,
         ask: CopilotAsk,
     },
+    /// *Look here first* for an opened review (`Reply::LookFirst`): its changes ranked by
+    /// risk with their reasons, what is safe to skim and a reading time. No agent turn. With
+    /// `wait`, the answer waits a few seconds for the call graph to count callers.
+    GetLookFirst {
+        pr: PrRef,
+        #[serde(default)]
+        wait: bool,
+    },
     /// The comments hidden in this pull request (`Reply::HiddenComments`).
     GetHiddenComments {
         pr: PrRef,
@@ -790,6 +799,7 @@ pub enum Reply {
     ReviewFile(Box<Review>),
     Cached(Box<CachedReview>),
     OpenTabs(OpenTabs),
+    LookFirst(LookFirst),
     /// The comments hidden in one pull request.
     HiddenComments(HiddenComments),
     Diff(Vec<FileDiff>),
@@ -2684,6 +2694,27 @@ mod tests {
             wire(&outdated),
             r#"{"type":"event","topic":"reviews","event":{"review_outdated":{"pr":"acme/widgets#7","moved":2,"obsolete":1}}}"#
         );
+    }
+
+    #[test]
+    fn look_first_messages_round_trip() {
+        assert_eq!(
+            wire(&Command::GetLookFirst {
+                pr: acme7(),
+                wait: false
+            }),
+            r#"{"get_look_first":{"pr":"acme/widgets#7","wait":false}}"#
+        );
+        let old: Command =
+            serde_json::from_str(r#"{"get_look_first":{"pr":"acme/widgets#7"}}"#).unwrap();
+        assert_eq!(
+            old,
+            Command::GetLookFirst {
+                pr: acme7(),
+                wait: false
+            }
+        );
+        round_trip(Reply::LookFirst(LookFirst::default()));
     }
 
     #[test]

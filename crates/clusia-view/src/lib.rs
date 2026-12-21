@@ -3,4 +3,5 @@
 pub mod diff;
 pub mod heatmap;
 pub mod lists;
+pub mod look;
 pub mod status;

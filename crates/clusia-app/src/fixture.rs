@@ -3158,6 +3158,38 @@ fn file(path: &str, status: &str, lines: &[&str]) -> FileDiff {
     }
 }
 
+/// *Look here first* for the demo review, ranked from its diff, its conversation, the demo
+/// checks' findings and the callers the demo call graph would count.
+pub fn demo_look(view: &ReviewView, now: i64) -> clusia_core::look::LookFirst {
+    use clusia_core::look::{CallersState, ChangedSpan, LookInput, look_first};
+    let span = |path: &str, start_line, end_line, callers, signature_changed| ChangedSpan {
+        path: path.into(),
+        start_line,
+        end_line,
+        callers,
+        signature_changed,
+    };
+    let functions = [
+        span("src/auth/refresh.rs", 39, 51, 7, false),
+        span("src/auth/store.rs", 73, 120, 4, true),
+        span("src/client/http.rs", 13, 40, 12, false),
+    ];
+    let (results, _) = demo_checks(now);
+    let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
+    let threads = view
+        .conversation
+        .as_ref()
+        .map(|c| c.review_threads.as_slice())
+        .unwrap_or_default();
+    look_first(&LookInput {
+        files: &view.diff,
+        threads,
+        findings: &findings,
+        functions: &functions,
+        callers: CallersState::Counted,
+    })
+}
+
 fn demo_diff() -> Vec<FileDiff> {
     vec![
         file(

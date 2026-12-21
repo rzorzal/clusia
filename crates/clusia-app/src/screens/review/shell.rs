@@ -2121,6 +2121,7 @@ mod tests {
         assert_eq!(
             labels,
             [
+                ("Look first", false),
                 ("Diagrams", false),
                 ("Security", false),
                 ("Diff 7", true),
@@ -2328,7 +2329,7 @@ mod tests {
         let pr = testing::open_ready(&mut app, false);
         assert_eq!(testing::count::<SectionBody>(&mut app), 1);
         assert_eq!(testing::count::<OpeningRegion>(&mut app), 0);
-        assert_eq!(testing::count::<SectionTab>(&mut app), 6);
+        assert_eq!(testing::count::<SectionTab>(&mut app), 7);
         assert_eq!(testing::count::<DraftCardButton>(&mut app), 3);
         assert_eq!(testing::count::<FinalizeButton>(&mut app), 1);
         let tests = testing::find::<SectionTab>(&mut app, |t| t.section == ReviewSection::Tests);

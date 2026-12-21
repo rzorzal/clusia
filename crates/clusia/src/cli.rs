@@ -339,6 +339,10 @@ pub enum ReviewCommand {
         #[arg(long, default_value = "")]
         summary: String,
     },
+    /// Look here first: the changes ranked by risk, each with its reasons, a reading time and
+    /// what is safe to skim. Reads what Clúsia already has (open the review first); it never
+    /// asks the agent.
+    Look { pr: String },
     /// Leave the review (kept if it has comments).
     Close { pr: String },
     /// Throw the review away.

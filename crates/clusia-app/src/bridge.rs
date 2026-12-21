@@ -28,6 +28,7 @@ use clusia_core::functions::{
     CaseInput, CaseResult, CaseScope, CasesAsk, DriverCode, FunctionsView,
 };
 use clusia_core::load::{LoadAsk, LoadInput};
+use clusia_core::look::LookFirst;
 use clusia_core::revalidation::{self, Revalidation};
 use clusia_core::story::StoryVersion;
 use clusia_core::system::{LogTail, SendResult, SystemView};
@@ -224,6 +225,8 @@ pub enum Ask {
     /// Both checks' results and states, and which findings were accepted or dismissed:
     /// `ChecksTell::Loaded`.
     GetChecks(PrRef),
+    /// *Look here first* for the review: `Tell::Look`.
+    GetLookFirst(PrRef),
     /// The comments hidden in the review: `Tell::Hidden`.
     GetHiddenComments(PrRef),
     /// Hides the comment or thread `key`, which holds `posts` posts now, or shows it again
@@ -1585,6 +1588,11 @@ pub enum Tell {
     Permission(PermissionTell),
     /// What the review's security and audit checks did.
     Checks(ChecksTell),
+    /// *Look here first* as the daemon ranked it; `None` when it could not.
+    Look {
+        pr: PrRef,
+        page: Option<LookFirst>,
+    },
     /// The comments hidden in a review, as the daemon keeps them.
     Hidden {
         pr: PrRef,
@@ -1817,6 +1825,7 @@ fn offline(ask: &Ask, teller: &Teller) -> bool {
         })),
         // The checks and the diagrams are read again after a reconnect: no toast for a read.
         Ask::GetChecks(_)
+        | Ask::GetLookFirst(_)
         | Ask::GetHiddenComments(_)
         | Ask::GetRevalidation(_)
         | Ask::GetDiagrams(_)
@@ -2657,6 +2666,21 @@ async fn answer(
             notify(client, teller, Command::StopCheck { pr, kind }, "").await?;
         }
         Ask::GetChecks(pr) => send_checks(client, teller, pr).await?,
+        Ask::GetLookFirst(pr) => {
+            let reply = request(
+                client,
+                Command::GetLookFirst {
+                    pr: pr.clone(),
+                    wait: false,
+                },
+            )
+            .await?;
+            let page = match reply {
+                Some(Reply::LookFirst(page)) => Some(page),
+                _ => None,
+            };
+            teller.send(Tell::Look { pr, page });
+        }
         Ask::GetHiddenComments(pr) => {
             if let Some(Reply::HiddenComments(set)) =
                 request(client, Command::GetHiddenComments { pr: pr.clone() }).await?
@@ -4549,6 +4573,7 @@ pub(crate) fn pump(
                 }
                 for tab in tabs_in.0.values_mut() {
                     changed |= std::mem::take(&mut tab.ui.hidden_asked);
+                    changed |= std::mem::take(&mut tab.ui.look_asked);
                 }
                 for model in diagrams.0.values_mut() {
                     model.asked = false;
@@ -4605,6 +4630,13 @@ pub(crate) fn pump(
             Tell::AgentLog { pr, entries } => chats.replay(&pr, &entries),
             Tell::Permission(tell) => permissions.apply(tell, &mut chats, clock.now_ms()),
             Tell::Checks(tell) => {
+                // A finished check or a settled finding can move a change on *Look here first*.
+                // The page asks again on its own; the tabs show nothing new until it answers.
+                if matches!(tell, ChecksTell::Done { .. } | ChecksTell::Settled { .. })
+                    && let Some(tab) = tabs_in.0.get_mut(tell.pr())
+                {
+                    tab.ui.look_asked = false;
+                }
                 changed |= checks::close_edited(tabs_in, &tell);
                 checks.apply(&tell);
                 changed |= checks::reconcile_editors(
@@ -4613,6 +4645,15 @@ pub(crate) fn pump(
                     &mut toasts,
                     time.elapsed_secs_f64(),
                 );
+            }
+            Tell::Look { pr, page } => {
+                if let Some(tab) = tabs_in.0.get_mut(&pr) {
+                    tab.ui.look_failed = page.is_none();
+                    if page.is_some() {
+                        tab.ui.look = page;
+                    }
+                    changed = true;
+                }
             }
             Tell::Hidden { pr, set } => {
                 if let Some(tab) = tabs_in.0.get_mut(&pr) {
@@ -4656,6 +4697,10 @@ pub(crate) fn pump(
                 } = &tell
                 {
                     stories.index_finished(pr);
+                    // Callers count once the call graph is ready.
+                    if let Some(tab) = tabs_in.0.get_mut(pr) {
+                        tab.ui.look_asked = false;
+                    }
                 }
                 calls.apply(&tell);
             }
@@ -5129,6 +5174,14 @@ pub(crate) fn demo_answers(
             Ask::CloseReview(pr) | Ask::Discard(pr) => tells.push(Tell::Left(pr)),
             // The window already applied the change to its copy of the set; the demo has no
             // other store, so the daemon's answer is that copy.
+            Ask::GetLookFirst(pr) => {
+                let page = tabs
+                    .0
+                    .get(&pr)
+                    .and_then(|t| t.ready())
+                    .map(|ready| fixture::demo_look(&ready.view, now));
+                tells.push(Tell::Look { pr, page });
+            }
             Ask::GetHiddenComments(pr)
             | Ask::SetCommentHidden { pr, .. }
             | Ask::ShowComments { pr, .. } => {

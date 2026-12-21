@@ -43,6 +43,8 @@ pub enum Scene {
     AgentChat,
     ConfigHarness,
     Permission,
+    /// *Look here first*: the opening section of a review, ranked with its reasons.
+    LookFirst,
     Security,
     Audits,
     AuditsAll,
@@ -404,6 +406,7 @@ mod tests {
             ("agent-chat", Scene::AgentChat),
             ("config-harness", Scene::ConfigHarness),
             ("permission", Scene::Permission),
+            ("look-first", Scene::LookFirst),
             ("security", Scene::Security),
             ("audits", Scene::Audits),
             ("audits-all", Scene::AuditsAll),

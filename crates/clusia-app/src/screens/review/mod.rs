@@ -19,6 +19,7 @@ pub mod finalize;
 pub mod highlight;
 pub mod leave;
 pub mod loading;
+pub mod look;
 pub mod revalidation;
 pub mod rows;
 pub mod shell;
@@ -46,6 +47,7 @@ impl Plugin for ReviewPlugin {
                 editor::EditorPlugin,
                 loading::LoadingPlugin,
                 whats_new::WhatsNewPlugin,
+                look::LookPlugin,
             ))
             .add_plugins((
                 finalize::FinalizePlugin,

@@ -18,6 +18,7 @@ pub mod launch_agent;
 pub mod load;
 pub mod local;
 pub mod logging;
+pub mod look;
 pub mod media;
 pub mod notify;
 pub mod paths;

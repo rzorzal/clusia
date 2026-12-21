@@ -259,6 +259,17 @@ fn stored(shared: &Shared, pr: &PrRef) -> Vec<CheckResult> {
     })
 }
 
+/// The findings of the stored results for `head` that were not dismissed.
+pub(crate) fn open_findings(shared: &Shared, pr: &PrRef, head: &str) -> Vec<Finding> {
+    let known = load_agent_state(&shared.paths, pr).unwrap_or_default();
+    stored(shared, pr)
+        .into_iter()
+        .filter(|r| r.head == head)
+        .flat_map(|r| r.findings)
+        .filter(|f| !known.dismissed_findings.contains(&f.id))
+        .collect()
+}
+
 fn current_head(shared: &Shared, pr: &PrRef) -> Option<String> {
     reviews::load_stored(shared, pr)
         .ok()
