@@ -400,7 +400,7 @@ async fn main_hash(
     if prepare {
         // Preparing main is a test activity: a Ctrl-C then stops that, not a system.
         stop.stop_with(StopWith::Tests);
-        view = ensure_main(client, pr, view, yes, stop).await?;
+        view = ensure_main(client, pr, view, yes, true, stop).await?;
         stop.stop_with(StopWith::System(RunSide::Main));
     }
     match view.main.plan {

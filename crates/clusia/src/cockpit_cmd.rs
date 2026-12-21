@@ -7,7 +7,7 @@ use clusia_core::load::{
     LOAD_CHANGED, LoadAsk, LoadView, load_plan_text, load_status, method_text, mode_text,
 };
 use clusia_core::printable::{printable, printable_lines};
-use clusia_core::tests::RunnerKind;
+use clusia_core::tests::{Approve, RunnerKind, STEP_SYSTEM, STEP_TESTS, SetupPlan, StepState};
 use clusia_protocol::{Client, ClientError, Command as Request, Event, Reply};
 use serde_json::json;
 
@@ -15,9 +15,7 @@ use crate::cases_cmd::{pick_function, read_functions};
 use crate::check::line_of;
 use crate::run::{CliError, unexpected};
 use crate::system_cmd::system_plan_lines;
-use crate::tests_cmd::{
-    Interrupts, approval_of, confirm, duration_text, follow, plan_lines, runner_text,
-};
+use crate::tests_cmd::{Interrupts, confirm, duration_text, follow, plan_lines, runner_text};
 
 /// How many lines of a failed round's output are shown.
 const TAIL_LINES: usize = 20;
@@ -754,14 +752,25 @@ pub(crate) async fn ensure_main(
     pr: &PrRef,
     mut view: CockpitView,
     yes: bool,
+    with_system: bool,
     stop: &mut Interrupts<'_>,
 ) -> Result<CockpitView, CliError> {
-    if matches!(view.main.phase, MainPhase::Ready) {
+    // Main's system needs its SYSTEM section approved, even when the rest of main is ready.
+    let system_unapproved = |view: &CockpitView| {
+        with_system
+            && view
+                .main
+                .plan
+                .as_ref()
+                .and_then(|p| p.system.as_ref())
+                .is_some_and(|s| !s.approved)
+    };
+    if matches!(view.main.phase, MainPhase::Ready) && !system_unapproved(&view) {
         return Ok(view);
     }
     if !matches!(
         view.main.phase,
-        MainPhase::Creating | MainPhase::Preparing { .. }
+        MainPhase::Creating | MainPhase::Preparing { .. } | MainPhase::Ready
     ) {
         // The view is read again right after, so what was told meanwhile is not lost.
         stop.ask(
@@ -781,12 +790,12 @@ pub(crate) async fn ensure_main(
         .await?;
     }
     match &view.main.phase {
-        MainPhase::Ready => return Ok(view),
-        MainPhase::NeedsSetup => {}
+        MainPhase::Ready if !system_unapproved(&view) => return Ok(view),
+        MainPhase::Ready | MainPhase::NeedsSetup => {}
         MainPhase::Preparing { .. } => {}
         _ => return Err(refused(main_failure(&view))),
     }
-    if matches!(view.main.phase, MainPhase::NeedsSetup) {
+    if matches!(view.main.phase, MainPhase::NeedsSetup | MainPhase::Ready) {
         let Some(plan) = view.main.plan.clone() else {
             return Err(refused("Main has no setup plan"));
         };
@@ -818,7 +827,7 @@ pub(crate) async fn ensure_main(
         let request = Request::PrepareMain {
             pr: pr.clone(),
             main_hash: plan.recipe_hash.clone(),
-            approve: approval_of(&plan),
+            approve: main_approval_of(&plan),
         };
         stop.ask(client, request, true, "preparing main").await?;
         client.take_events();
@@ -838,6 +847,22 @@ pub(crate) async fn ensure_main(
             main_failure(&view)
         )))
     }
+}
+
+/// What preparing main approves: the steps still to do and the test commands, as on the pull
+/// request, and main's SYSTEM section when its plan has one.
+pub(crate) fn main_approval_of(plan: &SetupPlan) -> Approve {
+    let mut ids: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.state, StepState::Missing | StepState::Failed { .. }))
+        .map(|s| s.id.clone())
+        .collect();
+    ids.push(STEP_TESTS.into());
+    if plan.system.is_some() {
+        ids.push(STEP_SYSTEM.into());
+    }
+    Approve::Steps(ids)
 }
 
 /// What a run is asked to do.
@@ -959,7 +984,7 @@ async fn run_items(
     let (id, skipped, plan) = loop {
         let mut plan = plan_run(&view, &target, pr)?;
         if on_main && !matches!(view.main.phase, MainPhase::Ready) {
-            view = ensure_main(client, pr, view, yes, stop).await?;
+            view = ensure_main(client, pr, view, yes, false, stop).await?;
             plan = plan_run(&view, &target, pr)?;
         }
         let request = Request::RunCockpit {

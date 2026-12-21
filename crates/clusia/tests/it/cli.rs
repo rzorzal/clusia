@@ -6760,6 +6760,63 @@ mod system_against_a_scripted_daemon {
     }
 
     #[test]
+    fn a_ready_main_whose_system_is_not_approved_is_approved_before_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut cockpit = clusia_core::cockpit::CockpitView::new("9be1d07");
+        cockpit.main.phase = clusia_core::cockpit::MainPhase::Ready;
+        let mut main_plan = plan(true);
+        main_plan.recipe_hash = "m1".into();
+        main_plan.system.as_mut().unwrap().approved = false;
+        cockpit.main.plan = Some(main_plan);
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = scripted(
+            dir.path(),
+            &rt,
+            tests_of(plan(true)),
+            move |cmd, say| match cmd {
+                Request::GetCockpit { .. } => {
+                    let mut view = cockpit.clone();
+                    if prepared.load(std::sync::atomic::Ordering::SeqCst) {
+                        view.main
+                            .plan
+                            .as_mut()
+                            .unwrap()
+                            .system
+                            .as_mut()
+                            .unwrap()
+                            .approved = true;
+                    }
+                    ok(Reply::Cockpit(Box::new(view)))
+                }
+                Request::PrepareMain { .. } => {
+                    prepared.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ok(Reply::Ack)
+                }
+                Request::StartSystem { .. } => {
+                    tell(say, 100, vec![main_view(SystemState::Running)]);
+                    ok(Reply::System(Box::new(main_view(SystemState::Starting {
+                        stage: StartStage::Start,
+                    }))))
+                }
+                _ => ok(Reply::Ack),
+            },
+        );
+        let done = finish(system_cmd(
+            dir.path(),
+            &["start", "acme/widgets#7", "--main", "--yes"],
+        ));
+        assert_eq!(done.code, Some(0), "{}\n{}", done.out, done.err);
+        let prepare = &sent(&asked, "PrepareMain")[0];
+        assert!(prepare.contains("\"system\""), "{prepare}");
+        assert!(
+            sent(&asked, "OpenMain").is_empty(),
+            "a ready main is not opened again"
+        );
+        assert!(sent(&asked, "StartSystem")[0].contains("side: Main"));
+    }
+
+    #[test]
     fn system_main_flag_sends_side_main() {
         // Status reads main's system.
         let dir = tempfile::tempdir().unwrap();
