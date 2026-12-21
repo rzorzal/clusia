@@ -84,7 +84,7 @@
 <section class="hero">
   <p class="eyebrow">From the install to your first review</p>
   <h1>Quick start</h1>
-  <p class="lead">Six steps from opening the app to publishing a review, then the commands you will use every day.</p>
+  <p class="lead">Six steps from opening the app to publishing a review, a sample pull request to try it on, then the commands you will use every day.</p>
   <p class="install-lead">Not installed yet?</p>
   <div class="install"><code data-copy tabindex="0" role="region" aria-label="Install command">curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash</code><button class="copy" aria-label="Copy install command">Copy</button></div>
 </section>
@@ -104,6 +104,18 @@
     <img class="shot-dark" src="assets/sp2-m5-first-run-both-dark.png" width="2560" height="1600" alt="The first run screen: connect GitHub, choose the folders with your clones and see which AI harness is installed (dark mode)" loading="lazy">
     <figcaption>Step 3: the first run on a new machine.</figcaption>
   </figure>
+</section>
+
+<section>
+  <h2>Try it on a sample pull request</h2>
+  <p>Three small public repositories each have one open pull request to practise on: a token service in Node, a posts API in Python and a link shortener in Go. Open one, ask the agent, run the tests near the change, then discard the review instead of publishing it.</p>
+  <div class="code"><pre tabindex="0" role="region" aria-label="Command example"><code data-copy>clusia open rzorzal/clusia-sample-node#1
+clusia ask rzorzal/clusia-sample-node#1 &quot;What could go wrong in this change?&quot;
+clusia tests rzorzal/clusia-sample-node#1 --generate
+clusia tests rzorzal/clusia-sample-node#1 --setup
+clusia tests rzorzal/clusia-sample-node#1 --run --near
+clusia review discard rzorzal/clusia-sample-node#1</code></pre><button class="copy" aria-label="Copy the sample commands">Copy</button></div>
+  <p>The same works with <code>rzorzal/clusia-sample-python#1</code> and <code>rzorzal/clusia-sample-go#1</code>. With Docker, Colima, OrbStack or Podman running, the System sub-tab of the Tests tab can also start the pull request's system and load it against main.</p>
 </section>
 
 <section class="reveal">

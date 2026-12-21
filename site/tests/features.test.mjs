@@ -12,6 +12,9 @@ const css = readFileSync(SITE + 'css/site.css', 'utf8');
 const main = html.slice(html.indexOf('<main'), html.indexOf('</main>'));
 
 const FEATURES = [
+  ["Run the pull request's tests, isolated", 'sp4-m1b-tests-auto'],
+  ['Start the system and call it', 'sp4-m3b-system-running'],
+  ['Load this PR against main', 'sp4-m3d-cockpit-load'],
   ['Review in a local worktree', 'sp1-m5b-review'],
   ['Rich comments with a preview of what GitHub will show', 'sp1-m5c-composer'],
   ['Drafts that follow the code: revalidation after new commits', 'sp2-m4-revalidated'],
