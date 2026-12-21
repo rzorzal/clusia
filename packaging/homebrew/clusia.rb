@@ -1,23 +1,37 @@
 class Clusia < Formula
   desc "PR reviews for humans: macOS app, menu bar tray and CLI"
   homepage "https://github.com/rzorzal/clusia"
+  # The release workflow's universal (arm64 + x86_64) binaries, signed ad hoc. A formula, not a
+  # cask: Homebrew quarantines only cask downloads, so these run without a Gatekeeper prompt.
+  # scripts/bump-formula.sh writes the version and the checksum after each release.
+  url "https://github.com/rzorzal/clusia/releases/download/v0.1.0/clusia-macos-universal.tar.gz"
+  version "0.1.0"
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "Apache-2.0"
-  head "https://github.com/rzorzal/clusia.git", branch: "main"
 
-  depends_on "rust" => :build
+  head do
+    url "https://github.com/rzorzal/clusia.git", branch: "main"
+    depends_on "rust" => :build
+  end
+
   depends_on :macos
 
   def install
     # `clusia install` assembles Clusia.app from these four programs.
-    %w[clusia clusiad clusia-tray clusia-app].each do |crate|
-      system "cargo", "install", *std_cargo_args(root: libexec, path: "crates/#{crate}")
+    programs = %w[clusia clusiad clusia-tray clusia-app]
+    if build.head?
+      programs.each do |crate|
+        system "cargo", "install", *std_cargo_args(root: libexec, path: "crates/#{crate}")
+      end
+    else
+      (libexec/"bin").install programs
     end
     bin.install_symlink libexec/"bin/clusia"
   end
 
   def caveats
     <<~EOS
-      Homebrew builds Clúsia but cannot write to /Applications or ~/Library, so finish
+      Homebrew installs Clúsia but cannot write to /Applications or ~/Library, so finish
       the install once with:
 
         clusia install --from #{opt_libexec}/bin
