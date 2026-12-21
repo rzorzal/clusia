@@ -4,7 +4,8 @@ use clusia_core::PrRef;
 use clusia_core::cockpit::*;
 use clusia_core::functions::valid_slug;
 use clusia_core::load::{
-    LOAD_CHANGED, LoadAsk, LoadView, load_plan_text, load_status, method_text, mode_text,
+    LOAD_CHANGED, LOAD_NEEDS_MAIN, LoadAsk, LoadView, load_plan_text, load_status, method_text,
+    mode_text,
 };
 use clusia_core::printable::{printable, printable_lines};
 use clusia_core::tests::{Approve, RunnerKind, STEP_SYSTEM, STEP_TESTS, SetupPlan, StepState};
@@ -90,8 +91,10 @@ impl CockpitWanted {
     /// is set: `--yes` and `--setup` alone belong to the setup step.
     pub(crate) fn from_flags(flags: CockpitFlags) -> Result<Option<CockpitWanted>, CliError> {
         // With `--copilot`, `--bench` only names the item to ask about.
-        let runs = flags.run_scenarios || (flags.bench.is_some() && flags.copilot.is_none());
-        if flags.on_main && !runs && flags.run_load.is_none() {
+        let runs = flags.run_scenarios
+            || (flags.bench.is_some() && flags.copilot.is_none())
+            || flags.run_load.is_some();
+        if flags.on_main && !runs {
             return Err(usage(
                 "--on-main needs --run-scenarios, --bench or --run-load",
             ));
@@ -817,7 +820,7 @@ pub(crate) async fn ensure_main(
             eprintln!("{line}");
         }
         if let Some(system) = &plan.system {
-            for line in system_plan_lines(system) {
+            for line in system_plan_lines(system, RunSide::Main) {
                 eprintln!("{line}");
             }
         }
@@ -1311,19 +1314,24 @@ fn load_ref(slug: &str) -> ItemRef {
 }
 
 /// Runs one load test on this PR's system, or alternated with main's for `on_main`, streams
-/// the rounds and prints the item with its comparison.
+/// the rounds and prints the item with its comparison. With `on_main`, main is prepared first
+/// when it is not ready, with its own approval; main's system is never started here.
 #[allow(clippy::too_many_arguments)]
 async fn run_load(
     client: &mut Client,
     pr: &PrRef,
     slug: &str,
     on_main: bool,
+    yes: bool,
     json_out: bool,
     stop: &mut Interrupts<'_>,
     done: &mut Done,
 ) -> Result<(), CliError> {
     let item = load_ref(slug);
     let mut view = read_cockpit(client, pr, stop).await?;
+    if on_main && !matches!(view.main.phase, MainPhase::Ready) {
+        view = ensure_main(client, pr, view, yes, false, stop).await?;
+    }
     let mut retried = false;
     let id = loop {
         let Some(load) = view.loads.iter().find(|l| l.slug == slug) else {
@@ -1346,6 +1354,11 @@ async fn run_load(
             {
                 retried = true;
                 view = read_cockpit(client, pr, stop).await?;
+            }
+            Err(CliError::Client(ClientError::Server(e))) if e.message == LOAD_NEEDS_MAIN => {
+                return Err(refused(format!(
+                    "{LOAD_NEEDS_MAIN}: clusia system start {pr} --main"
+                )));
             }
             Err(e) => return Err(e),
         }
@@ -1398,15 +1411,27 @@ async fn run_load(
     {
         done.human.extend(round_failure_lines(r));
     }
+    let failed = load
+        .comparison
+        .as_ref()
+        .filter(|c| on_main && matches!(c.verdict, Verdict::Failed { .. }));
     if on_main && let Some(c) = &load.comparison {
         done.human.extend(comparison_lines(c));
-        if let CompareOutcome::Failed { message } = &c.outcome {
-            done.human.push(format!("  {}", line_of(message)));
-        }
     }
     let code = load_exit_code(load, on_main, &rounds);
     if code != 0 && done.failed.is_none() {
-        done.failed = Some((code, load_exit_message(code).into()));
+        // A failed comparison says why in its verdict line: whose system stopped.
+        let message = failed.map_or_else(
+            || load_exit_message(code).into(),
+            |c| {
+                let line = line_of(&c.line);
+                let mut chars = line.chars();
+                chars.next().map_or(line.clone(), |first| {
+                    first.to_ascii_lowercase().to_string() + chars.as_str()
+                })
+            },
+        );
+        done.failed = Some((code, message));
     }
     done.json.insert("load".into(), json!(load));
     Ok(())
@@ -1589,7 +1614,17 @@ pub(crate) async fn run(
         done.json.insert("loads".into(), json!(view.loads));
     }
     if let Some(slug) = &wanted.run_load {
-        run_load(client, pr, slug, wanted.on_main, json_out, stop, &mut done).await?;
+        run_load(
+            client,
+            pr,
+            slug,
+            wanted.on_main,
+            wanted.yes,
+            json_out,
+            stop,
+            &mut done,
+        )
+        .await?;
     }
     if let Some(copilot) = &wanted.copilot {
         ask_copilot(client, pr, copilot, stop, &mut done).await?;
@@ -2469,9 +2504,13 @@ mod tests {
         assert_eq!(
             load_exit_code(
                 &with(
-                    Verdict::NotEnoughRounds,
+                    Verdict::Failed {
+                        side: Some(RunSide::Main),
+                        message: "The system of main stopped".into(),
+                    },
                     CompareOutcome::Failed {
-                        message: "The system of main stopped".into()
+                        message: "The system of main stopped".into(),
+                        side: Some(RunSide::Main),
                     }
                 ),
                 true,
@@ -2509,6 +2548,15 @@ mod tests {
         .unwrap();
         assert_eq!(wanted.run_load.as_deref(), Some("mint-tokens"));
         assert!(wanted.on_main);
+        let yes = CockpitWanted::from_flags(CockpitFlags {
+            run_load: Some("mint-tokens".into()),
+            on_main: true,
+            yes: true,
+            ..flags()
+        })
+        .expect("--yes approves main's plan for a load run on main")
+        .unwrap();
+        assert!(yes.on_main && yes.yes);
         let write = CockpitWanted::from_flags(CockpitFlags {
             write_loads: true,
             endpoint: Some("POST /oauth/token".into()),

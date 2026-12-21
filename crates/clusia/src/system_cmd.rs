@@ -328,7 +328,7 @@ async fn start(
         for line in plan_lines(&plan) {
             eprintln!("{line}");
         }
-        for line in system_plan_lines(&system) {
+        for line in system_plan_lines(&system, RunSide::Pr) {
             eprintln!("{line}");
         }
         if !yes && !confirm("Approve the setup, the system and its test commands? [y/N] ").await? {
@@ -848,7 +848,7 @@ async fn fix(
     .await?;
     let view = generated(client, pr, json, stop).await?;
     let human = match view.plan.as_ref().and_then(|p| p.system.as_ref()) {
-        Some(system) => system_plan_lines(system),
+        Some(system) => system_plan_lines(system, RunSide::Pr),
         None => vec!["The new recipe has no [system] section.".into()],
     };
     let system = system_of(
@@ -999,8 +999,11 @@ pub(crate) fn system_lines(view: &SystemView, now: i64) -> Vec<String> {
             .into(),
         );
         lines.push(format!("  {}", printable(&spec.start)));
+        if !spec.env.is_empty() {
+            lines.push(format!("  variables {VARIABLES_NOTE}"));
+        }
         for (name, value) in &spec.env {
-            lines.push(format!("  {}={} (fake)", printable(name), printable(value)));
+            lines.push(format!("    {}={}", printable(name), printable(value)));
         }
     }
     if live {
@@ -1075,8 +1078,9 @@ pub(crate) fn failure_lines(failure: &SystemFailure) -> Vec<String> {
     lines
 }
 
-/// The SYSTEM section of the setup plan, as the reviewer reads it before approving.
-pub(crate) fn system_plan_lines(plan: &SystemPlan) -> Vec<String> {
+/// The SYSTEM section of the setup plan, as the reviewer reads it before approving. Main's has
+/// no endpoints of its own: a comparison sends the pull request's to both.
+pub(crate) fn system_plan_lines(plan: &SystemPlan, side: RunSide) -> Vec<String> {
     const DETAIL: &str = "           ";
     let mut lines = vec![
         SYSTEM_PLAN_HEADER.to_string(),
@@ -1100,10 +1104,15 @@ pub(crate) fn system_plan_lines(plan: &SystemPlan) -> Vec<String> {
         lines.push(format!("  services {}", names.join(", ")));
     }
     lines.push(format!("  network  {}", network_plan_text(plan.network)));
-    lines.push(endpoints_plan_text(plan.endpoints.len()));
-    lines.push(format!("  {ENDPOINTS_PLAN_NOTE}"));
-    for id in &plan.endpoints {
-        lines.push(format!("    {}", printable(id)));
+    match side {
+        RunSide::Pr => {
+            lines.push(endpoints_plan_text(plan.endpoints.len()));
+            lines.push(format!("  {ENDPOINTS_PLAN_NOTE}"));
+            for id in &plan.endpoints {
+                lines.push(format!("    {}", printable(id)));
+            }
+        }
+        RunSide::Main => {}
     }
     for step in &plan.steps {
         let mark = match step.state {
@@ -1128,12 +1137,13 @@ pub(crate) fn system_plan_lines(plan: &SystemPlan) -> Vec<String> {
         ));
         lines.extend(command_lines(DETAIL, &step.command));
     }
+    // Shown before the yes: what it approves, not a refusal.
     lines.push(format!(
         "  {}: the system",
         if plan.approved {
             "approved"
         } else {
-            "not approved"
+            "to approve"
         }
     ));
     lines.push(SYSTEM_PLAN_FOOTER.into());
@@ -1353,7 +1363,8 @@ mod tests {
                 "Outbound network off for this review",
                 "START COMMAND · APPROVED",
                 "  cargo run -q --bin auth-api -- --port 8080",
-                "  DATABASE_URL=postgres://test:test@postgres/auth (fake)",
+                "  variables (test values · edit in the recipe)",
+                "    DATABASE_URL=postgres://test:test@postgres/auth",
                 "Stops when the review closes or Clúsia quits.",
                 "Where to test",
                 "  1. POST /oauth/token · api  Refresh goes through the queue.",
@@ -1746,20 +1757,20 @@ mod tests {
             approved: false,
             blocked: None,
         };
-        let lines = system_plan_lines(&system);
+        let lines = system_plan_lines(&system, RunSide::Pr);
         assert_eq!(lines[0], "SYSTEM · IN THE CONTAINER");
         for expected in [
             "  start    cargo run -q --bin auth-api -- --port 8080",
             "  health   GET /health on api · up to 60 s",
             "  ports    api 8080, admin 9090 → free ports on 127.0.0.1 only",
-            "  variables (fake · edit in the recipe)",
+            "  variables (test values · edit in the recipe)",
             "    RUST_LOG=info",
             "  services postgres",
             "  network  Outbound network — off: the system can reach its services and nothing else",
             "WHERE TO TEST · 1 ENDPOINT",
             "  read from the diff; the curl and Send are built by Clúsia",
             "    POST /oauth/token",
-            "  not approved: the system",
+            "  to approve: the system",
         ] {
             assert!(
                 lines.contains(&expected.to_string()),
@@ -1777,7 +1788,13 @@ mod tests {
         let mut hostile = system.clone();
         hostile.start = "a\n  health   forged".into();
         hostile.env.insert("X".into(), "v\u{1b}[2J".into());
-        let lines = system_plan_lines(&hostile);
+        let lines = system_plan_lines(&hostile, RunSide::Pr);
+        assert!(
+            system_plan_lines(&system, RunSide::Main)
+                .iter()
+                .all(|l| !l.starts_with("WHERE TO TEST") && !l.contains("POST /oauth/token")),
+            "main lists no endpoints of its own"
+        );
         assert!(lines.iter().all(|l| !l.contains('\u{1b}')), "{lines:?}");
         assert_eq!(
             lines

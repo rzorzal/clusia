@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::text::Underline;
 use bevy::ui_widgets::{Activate, Button as WidgetButton, observe};
 use clusia_core::PrRef;
-use clusia_core::system::{FAILURE_HEADER, PORTS_HEADER};
+use clusia_core::system::{FAILURE_HEADER, PORTS_HEADER, VARIABLES_NOTE};
 
 use super::frame::{Spawner, SystemDetailCard, SystemStatusCard};
 use super::network::{NetworkToggle, on_network_toggle};
@@ -507,16 +507,11 @@ fn draw_detail(c: &mut Spawner, fonts: &UiFonts, pr: &PrRef, v: &DetailView) {
             };
             c.spawn(text(fonts, label, SECTION));
             code_pane(c, fonts, start);
+            if !env.is_empty() {
+                c.spawn(text(fonts, VARIABLES_NOTE, FOOT));
+            }
             for pair in env {
-                c.spawn(Node {
-                    column_gap: px(6),
-                    flex_wrap: FlexWrap::Wrap,
-                    ..default()
-                })
-                .with_children(|r| {
-                    r.spawn(wrapped_text(fonts, pair.clone(), CODE));
-                    r.spawn(text(fonts, "(fake)", FOOT));
-                });
+                c.spawn(wrapped_text(fonts, pair.clone(), CODE));
             }
             links(c, fonts, pr, *can_edit, ask_why.as_deref());
         }

@@ -9,7 +9,7 @@ use bevy::ui_widgets::{Activate, observe};
 use clusia_core::PrRef;
 use clusia_core::cockpit::{
     ComparisonView, DeltaLabel, Freshness, MAIN_FIRST, MainPhase, Metric, MetricRow, PassCount,
-    SideStat, SideView, Verdict, delta_text, metric_value_text,
+    RunSide, SideStat, SideView, Verdict, delta_text, metric_value_text,
 };
 
 use super::frame::CockpitCompare;
@@ -49,13 +49,22 @@ fn is_a_verdict(c: &ComparisonView) -> bool {
         && c.main.freshness == Freshness::Current
         && !matches!(
             c.verdict,
-            Verdict::Running | Verdict::Stopped | Verdict::NotEnoughRounds
+            Verdict::Running | Verdict::Stopped | Verdict::NotEnoughRounds | Verdict::Failed { .. }
         )
 }
 
-/// The verdict box's tone: orange for worse, green for better, neutral for everything that is no
-/// verdict.
+/// The verdict box's tone: orange for worse and for a run this pull request's system failed,
+/// green for better, neutral for everything that is no verdict.
 pub fn verdict_tone(c: &ComparisonView) -> Tone {
+    let current = c.pr.freshness == Freshness::Current && c.main.freshness == Freshness::Current;
+    if current
+        && let Verdict::Failed {
+            side: Some(RunSide::Pr),
+            ..
+        } = c.verdict
+    {
+        return Tone::Orange;
+    }
     if !is_a_verdict(c) {
         return Tone::Neutral;
     }
@@ -842,9 +851,21 @@ mod tests {
             Verdict::NotEnoughRounds,
             Verdict::Stopped,
             Verdict::Running,
+            Verdict::Failed {
+                side: Some(RunSide::Main),
+                message: "The system of main stopped".into(),
+            },
         ] {
             assert_eq!(tone(v.clone()), Tone::Neutral, "{v:?}");
         }
+        assert_eq!(
+            tone(Verdict::Failed {
+                side: Some(RunSide::Pr),
+                message: "The system of this pull request stopped".into(),
+            }),
+            Tone::Orange,
+            "a failure of this pull request's own system"
+        );
         let worse_row = c
             .rows
             .iter()
@@ -860,7 +881,15 @@ mod tests {
 
     #[test]
     fn a_running_stopped_or_thin_comparison_draws_no_colored_delta() {
-        for verdict in [Verdict::Running, Verdict::Stopped, Verdict::NotEnoughRounds] {
+        for verdict in [
+            Verdict::Running,
+            Verdict::Stopped,
+            Verdict::NotEnoughRounds,
+            Verdict::Failed {
+                side: Some(RunSide::Main),
+                message: "The system of main stopped".into(),
+            },
+        ] {
             let mut view = scenario();
             let c = steady(&mut view);
             c.verdict = verdict.clone();

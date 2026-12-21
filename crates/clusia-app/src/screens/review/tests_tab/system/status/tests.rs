@@ -73,7 +73,10 @@ fn a_running_system_shows_its_ports_and_stops_or_restarts() {
     assert!(testing::shows(&mut app, "Running"));
     assert!(testing::shows(&mut app, "http://127.0.0.1:49152"));
     assert!(testing::shows(&mut app, "START COMMAND"));
-    assert!(testing::shows(&mut app, "(fake)"));
+    assert!(testing::shows(
+        &mut app,
+        clusia_core::system::VARIABLES_NOTE
+    ));
     let recipe_hash = hash(&mut app, &pr);
     let restart = testing::find::<SystemRestart>(&mut app, |s| s.0 == pr);
     testing::activate(&mut app, restart);

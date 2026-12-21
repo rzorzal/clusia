@@ -86,7 +86,7 @@ pub const STOPS_WHEN_KEPT: &str =
     "Started from the terminal: stops when the review closes or with clusia system stop.";
 pub const PORTS_HEADER: &str = "PORTS · 127.0.0.1 ONLY";
 pub const SYSTEM_PLAN_HEADER: &str = "SYSTEM · IN THE CONTAINER";
-pub const VARIABLES_NOTE: &str = "(fake · edit in the recipe)";
+pub const VARIABLES_NOTE: &str = "(test values · edit in the recipe)";
 pub const ENDPOINTS_PLAN_NOTE: &str = "read from the diff; the curl and Send are built by Clúsia";
 pub const SYSTEM_PLAN_FOOTER: &str =
     "Uses the approved test image · stops when the review closes or Clúsia quits";
@@ -1579,7 +1579,7 @@ mod tests {
         );
         assert_eq!(PORTS_HEADER, "PORTS · 127.0.0.1 ONLY");
         assert_eq!(SYSTEM_PLAN_HEADER, "SYSTEM · IN THE CONTAINER");
-        assert_eq!(VARIABLES_NOTE, "(fake · edit in the recipe)");
+        assert_eq!(VARIABLES_NOTE, "(test values · edit in the recipe)");
         assert_eq!(
             ENDPOINTS_PLAN_NOTE,
             "read from the diff; the curl and Send are built by Clúsia"

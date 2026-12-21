@@ -383,6 +383,10 @@ pub enum CompareOutcome {
     TimedOut,
     Failed {
         message: String,
+        /// The side whose system failed the run, when one did: this pull request's failure is
+        /// its own, main's is not.
+        #[serde(default)]
+        side: Option<RunSide>,
     },
 }
 
@@ -424,6 +428,8 @@ pub enum DeltaLabel {
     Same,
     NoVerdict,
     NotMeasured,
+    /// A difference shown but never judged: it counts as no difference in the verdict.
+    NotJudged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +471,11 @@ pub enum Verdict {
     Stopped,
     /// The comparison is still under way.
     Running,
+    /// The run failed: on `side`'s system when one stopped or broke, else for `message`.
+    Failed {
+        side: Option<RunSide>,
+        message: String,
+    },
     PassDiffers {
         pr: bool,
         main: bool,
@@ -1009,7 +1020,9 @@ pub fn env_value_of(kind: InputKind, value: &str) -> String {
 }
 
 /// The folder name of a scenario titled `title`: its lowercase letters and digits, runs of
-/// anything else as one `-`, at most 40 characters, and `-2`, `-3`, … when `taken` has it.
+/// anything else as one `-`, at most 40 characters cut after a whole word (inside a word only
+/// when the first word is longer), and `-2`, `-3`, … when `taken` has it. Slugs are stored, so
+/// only new items get a slug made by these rules.
 pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
     let mut base = String::new();
     for c in title.to_lowercase().chars() {
@@ -1019,7 +1032,15 @@ pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
             base.push('-');
         }
     }
-    let cut: String = base.trim_matches('-').chars().take(40).collect();
+    // Every character is ASCII here, so a byte index is a character index.
+    let whole = base.trim_matches('-');
+    let cut = match whole.get(..=SLUG_MAX) {
+        None => whole,
+        Some(head) => match head.rfind('-') {
+            Some(dash) => &head[..dash],
+            None => &head[..SLUG_MAX],
+        },
+    };
     let cut = cut.trim_matches('-');
     let name = if cut.is_empty() { "scenario" } else { cut };
     if !taken.contains(name) {
@@ -1030,6 +1051,9 @@ pub fn scenario_slug(title: &str, taken: &BTreeSet<String>) -> String {
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or_else(|| name.to_string())
 }
+
+/// The most characters of a slug before its `-<n>`.
+const SLUG_MAX: usize = 40;
 
 /// Whether `slug` is one `scenario_slug` can make: 1 to 40 of `[a-z0-9-]` that starts and ends
 /// with a letter or digit, then maybe `-` and one or two digits.
@@ -1274,7 +1298,13 @@ pub fn verdict(
     match outcome {
         CompareOutcome::Stopped => return Verdict::Stopped,
         CompareOutcome::Running => return Verdict::Running,
-        _ => {}
+        CompareOutcome::Failed { message, side } => {
+            return Verdict::Failed {
+                side: *side,
+                message: message.clone(),
+            };
+        }
+        CompareOutcome::Done | CompareOutcome::TimedOut => {}
     }
     if let Some((pr, main)) = pass
         && pr != main
@@ -1387,19 +1417,39 @@ pub fn verdict_line(v: &Verdict) -> String {
         Verdict::NotEnoughRounds => "No verdict: each side needs 3 finished rounds".into(),
         Verdict::Stopped => "Stopped: no verdict".into(),
         Verdict::Running => "Running: no verdict yet".into(),
+        Verdict::Failed {
+            side: Some(RunSide::Main),
+            message,
+        } => format!("No verdict: {}", failure_text(message)),
+        Verdict::Failed {
+            side: Some(RunSide::Pr) | None,
+            message,
+        } => format!("Failed: {}", failure_text(message)),
         Verdict::PassDiffers { pr: false, .. } => "Passes on main, fails on this PR".into(),
         Verdict::PassDiffers { pr: true, .. } => "Fails on main, passes on this PR".into(),
     }
 }
 
-/// The Δ cell: a signed percent for better and worse, `≈` inside the noise, `—` with no
-/// verdict, `new` for a worse number where main's median is 0.
+/// Why a run failed, as the end of a sentence: its first letter lowered and no final period.
+/// Only an ASCII capital is lowered, so a name that starts the message keeps its case otherwise.
+fn failure_text(message: &str) -> String {
+    let text = printable(message);
+    let trimmed = text.trim().trim_end_matches('.');
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(c) => c.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => "the run failed".into(),
+    }
+}
+
+/// The Δ cell: a signed percent for better, worse and a difference that is not judged, `≈`
+/// inside the noise, `—` with no verdict, `new` for a worse number where main's median is 0.
 pub fn delta_text(d: &Delta, main: Option<&SideStat>) -> String {
     match d.label {
         DeltaLabel::Same => "≈".into(),
         DeltaLabel::NoVerdict => "—".into(),
         DeltaLabel::NotMeasured => "not measured".into(),
-        DeltaLabel::Better | DeltaLabel::Worse => match d.percent {
+        DeltaLabel::Better | DeltaLabel::Worse | DeltaLabel::NotJudged => match d.percent {
             Some(p) if p < 0 => format!("\u{2212}{}%", p.unsigned_abs()),
             Some(0) => "0%".into(),
             Some(p) => format!("+{p}%"),
@@ -1493,6 +1543,14 @@ pub(crate) fn short_form(view: &ComparisonView) -> Option<String> {
     };
     match &view.verdict {
         Verdict::Stopped => Some("stopped: no verdict".into()),
+        Verdict::Failed {
+            side: Some(RunSide::Main),
+            message,
+        } => Some(format!("no verdict · {}", failure_text(message))),
+        Verdict::Failed {
+            side: Some(RunSide::Pr) | None,
+            message,
+        } => Some(format!("failed · {}", failure_text(message))),
         Verdict::Worse { metrics } | Verdict::Mixed { worse: metrics, .. } => {
             biggest(metrics).map(|r| row_text(r, "worse than main"))
         }
@@ -2433,6 +2491,19 @@ mod tests {
         assert_eq!(scenario_slug("\u{202e}", &none), "scenario");
         assert_eq!(scenario_slug("", &none), "scenario");
         assert_eq!(scenario_slug(&"a".repeat(50), &none), "a".repeat(40));
+        assert_eq!(
+            scenario_slug(
+                "Mint a token for each of many clients at one quick pace",
+                &none
+            ),
+            "mint-a-token-for-each-of-many-clients-at",
+            "cut after a whole word, never inside one"
+        );
+        assert_eq!(
+            scenario_slug(&format!("{} bc", "a".repeat(40)), &none),
+            "a".repeat(40),
+            "a word that ends at the limit is whole"
+        );
         assert_eq!(
             scenario_slug(&format!("{}-b", "a".repeat(39)), &none),
             "a".repeat(39),

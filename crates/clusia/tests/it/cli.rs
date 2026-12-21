@@ -5133,6 +5133,80 @@ mod tests_against_a_scripted_daemon {
     }
 
     #[test]
+    fn run_load_on_main_with_yes_prepares_main_first_and_says_how_to_start_its_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut plan = one_step_plan("Fetch dependencies on main", None, StepState::Missing);
+        plan.recipe_hash = "main-hash".into();
+        let mut needs = cview(
+            cscenario(ScenarioApproval::Approved),
+            MainPhase::NeedsSetup,
+            None,
+        );
+        needs.main.plan = Some(plan);
+        needs.loads = vec![cload()];
+        let mut ready = cview(
+            cscenario(ScenarioApproval::Approved),
+            MainPhase::Ready,
+            None,
+        );
+        ready.loads = vec![cload()];
+        let phase = Arc::new(Mutex::new(0u8));
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        super::check_against_a_scripted_daemon::daemon_result(
+            &rt,
+            &clusia_core::Paths::new(dir.path()).socket(),
+            move |cmd, _| {
+                seen.lock().unwrap().push(format!("{cmd:?}"));
+                match cmd {
+                    Request::GetTests { .. } => {
+                        Some(Ok(Reply::Tests(Box::new(view(TestsPhase::Ready, None)))))
+                    }
+                    Request::GetCockpit { .. } => {
+                        let p = *phase.lock().unwrap();
+                        Some(Ok(Reply::Cockpit(Box::new(if p == 0 {
+                            needs.clone()
+                        } else {
+                            ready.clone()
+                        }))))
+                    }
+                    Request::PrepareMain { main_hash, .. } => {
+                        assert_eq!(main_hash, "main-hash");
+                        *phase.lock().unwrap() = 1;
+                        Some(Ok(Reply::Ack))
+                    }
+                    // Main is ready, but its system was never started.
+                    Request::RunCockpit { .. } => Some(Err(clusia_protocol::ProtocolError::new(
+                        clusia_protocol::ErrorCode::InvalidState,
+                        clusia_core::load::LOAD_NEEDS_MAIN,
+                    ))),
+                    _ => Some(Ok(Reply::Ack)),
+                }
+            },
+        );
+        let mut child = tests_cmd(
+            dir.path(),
+            &["--run-load", "mint-tokens", "--on-main", "--yes"],
+        );
+        let code = ended_within(&mut child, Duration::from_secs(20));
+        let (out, err) = (stdout_of(&mut child), stderr_of(&mut child));
+        assert_eq!(code, Some(1), "{out}\n{err}");
+        assert!(
+            err.contains("Start main's system first: clusia system start acme/widgets#7 --main"),
+            "{err}"
+        );
+        let asked = asked.lock().unwrap().clone();
+        let at = |needle: &str| {
+            asked
+                .iter()
+                .position(|c| c.starts_with(needle))
+                .unwrap_or(usize::MAX)
+        };
+        assert!(at("PrepareMain") < at("RunCockpit"), "{asked:?}");
+    }
+
+    #[test]
     fn write_loads_asks_for_one_endpoint_and_waits_for_the_turn() {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();

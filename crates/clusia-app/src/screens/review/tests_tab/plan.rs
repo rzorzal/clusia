@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, ScrollArea, observe};
 use clusia_core::PrRef;
 use clusia_core::printable::{printable, printable_lines};
-use clusia_core::system::{system_plan_note, system_plan_title};
+use clusia_core::system::{VARIABLES_NOTE, system_plan_note, system_plan_title};
 use clusia_core::tests::{
     Approve, PlanStep, STEP_ENGINE, STEP_STACK, STEP_SYSTEM, STEP_TESTS, SetupPlan, StepPlace,
     StepState,
@@ -812,7 +812,7 @@ fn draw_commands(body: &mut Spawner, fonts: &UiFonts, view: &PlanView) {
                 vars.clone(),
                 Type::MONO.ink(Swatch::Fg),
             ));
-            c.spawn(text(fonts, "(fake · edit in the recipe)", Type::META));
+            c.spawn(text(fonts, VARIABLES_NOTE, Type::META));
         });
     }
 }
@@ -1948,7 +1948,10 @@ mod tests {
             &mut app,
             "API_KEY=fake_k3y_9a1  DATABASE_URL=postgres://test:test@postgres/shop"
         ));
-        assert!(testing::shows(&mut app, "(fake · edit in the recipe)"));
+        assert!(testing::shows(
+            &mut app,
+            "(test values · edit in the recipe)"
+        ));
         let (mut app, pr) = tests_app();
         let mut view = needs_setup(&app, &pr, "h1", base_steps());
         view.recipe.as_mut().unwrap().env.clear();

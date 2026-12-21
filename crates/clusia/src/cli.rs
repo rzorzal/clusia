@@ -194,8 +194,8 @@ pub enum Command {
         /// With --run-scenarios or --copilot: this scenario only.
         #[arg(long, value_name = "SLUG", conflicts_with = "bench")]
         scenario: Option<String>,
-        /// With --run-scenarios or --bench: compare with main, which is prepared first when
-        /// needed.
+        /// With --run-scenarios, --bench or --run-load: compare with main, which is prepared
+        /// first when needed.
         #[arg(long)]
         on_main: bool,
         /// Run the benchmark of a function, by id or exact name.

@@ -453,9 +453,11 @@ async fn a_slower_pr_is_worse_on_p95() {
         "{:#?}",
         view.rows
     );
-    assert_eq!(
-        row(&view, Metric::P99),
-        DeltaLabel::Same,
+    assert!(
+        matches!(
+            row(&view, Metric::P99),
+            DeltaLabel::Same | DeltaLabel::NotJudged
+        ),
         "p99 is shown, never decides"
     );
     let Verdict::Worse { metrics } = &view.verdict else {
@@ -572,8 +574,59 @@ async fn a_system_that_stops_mid_run_fails_the_comparison() {
     assert_eq!(
         record.outcome,
         CompareOutcome::Failed {
-            message: stopped_text(RunSide::Main).into()
+            message: stopped_text(RunSide::Main).into(),
+            side: Some(RunSide::Main),
         }
     );
     assert_eq!(stopped_text(RunSide::Main), "The system of main stopped");
+    let view = comparison(lab).await;
+    assert_eq!(view.line, "No verdict: the system of main stopped");
+    let cockpit = cockpit_of(cockpit(&lab.shared, &pr(7)).await);
+    assert_eq!(
+        cockpit.loads[0].status,
+        "no verdict · the system of main stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_pr_system_that_stops_mid_run_is_a_failure_of_this_pr() {
+    let l = load_lab(stored(2, 1, 0, 2), false, Some(fast), Some(fast)).await;
+    let lab = &l.lab;
+    let out = run(lab, true).await;
+    assert!(matches!(out, Outcome::Ok(Reply::CockpitStarted { .. })));
+    // The pull request's system goes down while its first round runs.
+    for _ in 0..200 {
+        if loads_of(&l.log, RunSide::Pr) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    lab.shared.tests.with(&pr(7), |entry| {
+        entry.system.as_mut().unwrap().state = SystemState::Stopped {
+            why: StopWhy::Reviewer,
+        }
+    });
+    settled(lab, 7).await;
+    let view = comparison(lab).await;
+    assert_eq!(
+        view.outcome,
+        CompareOutcome::Failed {
+            message: stopped_text(RunSide::Pr).into(),
+            side: Some(RunSide::Pr),
+        }
+    );
+    assert_eq!(
+        view.verdict,
+        Verdict::Failed {
+            side: Some(RunSide::Pr),
+            message: stopped_text(RunSide::Pr).into(),
+        },
+        "never a verdict from rows that were not measured"
+    );
+    assert_eq!(view.line, "Failed: the system of this pull request stopped");
+    let cockpit = cockpit_of(cockpit(&lab.shared, &pr(7)).await);
+    assert_eq!(
+        cockpit.loads[0].status,
+        "failed · the system of this pull request stopped"
+    );
 }

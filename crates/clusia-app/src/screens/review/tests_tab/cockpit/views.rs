@@ -515,7 +515,7 @@ fn results_of(model: &CockpitModel) -> (Option<&ComparisonView>, Option<&SideVie
 fn worse(c: &ComparisonView, metric: Metric) -> bool {
     let verdict_is_one = !matches!(
         c.verdict,
-        Verdict::Running | Verdict::Stopped | Verdict::NotEnoughRounds
+        Verdict::Running | Verdict::Stopped | Verdict::NotEnoughRounds | Verdict::Failed { .. }
     );
     verdict_is_one
         && c.pr.freshness == Freshness::Current
