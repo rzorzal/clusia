@@ -3,3 +3,6 @@ target/
 .clusia/
 .superpowers/
 .maestri/
+
+# Agent worktrees live inside the checkout
+/.claude/worktrees/
