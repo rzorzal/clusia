@@ -90,7 +90,7 @@ fn the_scenario_prompt_names_every_env_report_line_and_rule() {
 fn the_scenario_prompt_says_what_each_ask_wants() {
     let more = scenario_prompt(&scenario_context(ScenarioAsk::More));
     assert!(
-        more.contains("more scenarios unlike the ones listed"),
+        more.contains("more scenarios unlike the ones listed below: at most 3,"),
         "{more}"
     );
     let describe = scenario_prompt(&scenario_context(ScenarioAsk::Describe {

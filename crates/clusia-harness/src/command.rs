@@ -18,6 +18,25 @@ Be concise.";
 /// What `--allowedTools` always lists: reading and searching, nothing that writes.
 const READ_ONLY_TOOLS: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
 
+/// What `--tools` makes available: the tools a review uses, and the file and web tools the
+/// reviewer may still grant through the bridge. Leaving out the rest (subagents, workflows,
+/// schedules, worktrees, plugin tools) keeps their definitions out of every request of the turn,
+/// which roughly halves the context each request reads, and keeps a turn from starting
+/// subagents. A name this `claude` does not know is ignored.
+const TURN_TOOLS: [&str; 11] = [
+    "Bash",
+    "Read",
+    "Grep",
+    "Glob",
+    "LS",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+];
+
 /// The MCP tool `claude` calls for a permission it was not granted.
 const PROMPT_TOOL: &str = "mcp__clusia__approve";
 
@@ -130,7 +149,11 @@ impl ClaudeCode {
             .arg("--include-partial-messages")
             .args(["--permission-mode", "default"])
             .arg("--allowedTools")
-            .args(READ_ONLY_TOOLS);
+            .args(READ_ONLY_TOOLS)
+            .args(["--tools", &TURN_TOOLS.join(",")])
+            // The user's skills and commands: a turn never calls them, and their listing alone
+            // is thousands of tokens on every request.
+            .arg("--disable-slash-commands");
         if let Some(bridge) = &spec.bridge {
             cmd.args(["--permission-prompt-tool", PROMPT_TOOL])
                 .args(["--mcp-config", &mcp_config(bridge)])
@@ -259,6 +282,9 @@ mod tests {
                 "Grep",
                 "Glob",
                 "LS",
+                "--tools",
+                "Bash,Read,Grep,Glob,LS,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch",
+                "--disable-slash-commands",
                 "--append-system-prompt",
                 ROLE_PROMPT,
                 "--session-id",
@@ -285,7 +311,7 @@ mod tests {
         s.bridge = Some(bridge());
         let args = argv(&ClaudeCode::command(&s));
         assert_eq!(
-            args[..21],
+            args[..24],
             [
                 "-p",
                 "Is the expiry checked?",
@@ -300,6 +326,9 @@ mod tests {
                 "Grep",
                 "Glob",
                 "LS",
+                "--tools",
+                "Bash,Read,Grep,Glob,LS,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch",
+                "--disable-slash-commands",
                 "--permission-prompt-tool",
                 "mcp__clusia__approve",
                 "--mcp-config",
@@ -310,7 +339,7 @@ mod tests {
                 "--session-id",
             ]
         );
-        let config: serde_json::Value = serde_json::from_str(&args[16]).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&args[19]).unwrap();
         assert_eq!(
             config["mcpServers"]["clusia"]["args"][2],
             "/tmp/clusia/clusiad.sock"
@@ -374,6 +403,40 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_loads_only_the_review_tools_and_no_skills() {
+        let args = argv(&ClaudeCode::command(&spec()));
+        let tools = values_of(&args, "--tools");
+        assert_eq!(tools.len(), 1, "one comma-separated word");
+        let tools: Vec<&str> = tools[0].split(',').collect();
+        for kept in ["Bash", "Read", "Grep", "Glob", "Edit", "Write", "WebFetch"] {
+            assert!(tools.contains(&kept), "{kept}");
+        }
+        for left_out in [
+            "Agent",
+            "Task",
+            "Workflow",
+            "Skill",
+            "ScheduleWakeup",
+            "ToolSearch",
+        ] {
+            assert!(!tools.contains(&left_out), "{left_out}");
+        }
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+    }
+
+    #[test]
+    fn the_extra_arguments_cannot_bring_back_every_tool() {
+        let mut s = spec();
+        s.extra_args = ["--tools", "default", "--model", "sonnet"]
+            .map(String::from)
+            .to_vec();
+        let args = argv(&ClaudeCode::command(&s));
+        assert_eq!(args.iter().filter(|a| *a == "--tools").count(), 1);
+        assert_ne!(values_of(&args, "--tools"), ["default"]);
+        assert_eq!(args[args.len() - 2..], ["--model", "sonnet"]);
+    }
+
+    #[test]
     fn review_rules_never_reach_the_command_line() {
         let mut s = spec();
         s.rules = [
@@ -392,7 +455,7 @@ mod tests {
             values_of(&args, "--allowedTools"),
             ["Read", "Grep", "Glob", "LS"]
         );
-        assert!(!args.iter().any(|a| a.starts_with("Bash")));
+        assert!(!args.iter().any(|a| a == "Bash" || a.starts_with("Bash(")));
     }
 
     #[test]
