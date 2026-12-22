@@ -626,7 +626,9 @@ async fn nothing_launches_outside_the_process_tree() {
             "/usr/bin/open https://example.com",
             "/usr/bin/osascript -e 'return 1'",
             "/usr/bin/pbpaste",
-            "cp /usr/bin/osascript ./osa && ./osa -e 'return 1'",
+            // A copy escapes the exec rule; the AppleEvent it needs to start an app must not
+            // leave the sandbox.
+            "cp /usr/bin/osascript ./osa && ./osa -e 'tell application \"TextEdit\" to launch'",
             submit.as_str(),
         ] {
             let out = lab.run(mode, script).await;
@@ -657,8 +659,17 @@ async fn online_profile_reaches_no_local_socket() {
         (format!("{CURL} -sS -m 3 http://127.0.0.1:{v4}/"), false),
         (format!("{CURL} -sS -m 3 http://localhost:{v4}/"), false),
         (format!("{CURL} -sS -m 3 http://0.0.0.0:{any}/"), false),
+        // IPv4-mapped IPv6 addresses reach the IPv4 loopback and the wildcard address.
         (
             format!("{CURL} -sS -m 3 -g 'http://[::ffff:127.0.0.1]:{any}/'"),
+            false,
+        ),
+        (
+            format!("{CURL} -sS -m 3 -g 'http://[::ffff:127.0.0.1]:{v4}/'"),
+            false,
+        ),
+        (
+            format!("{CURL} -sS -m 3 -g 'http://[::ffff:0.0.0.0]:{any}/'"),
             false,
         ),
         (format!("{CURL} -sS -m 3 http://127.0.0.2:{any}/"), true),
@@ -671,7 +682,10 @@ async fn online_profile_reaches_no_local_socket() {
         ),
     ];
     match tcp_listener("[::1]:0") {
-        Some(v6) => cases.push((format!("{CURL} -sS -m 3 -g 'http://[::1]:{v6}/'"), false)),
+        Some(v6) => {
+            cases.push((format!("{CURL} -sS -m 3 -g 'http://[::1]:{v6}/'"), false));
+            cases.push((format!("{CURL} -sS -m 3 -g 'http://[::]:{v6}/'"), false));
+        }
         None => eprintln!("skipped the ::1 case: IPv6 loopback is off on this machine"),
     }
     for (script, may_be_unroutable) in &cases {
