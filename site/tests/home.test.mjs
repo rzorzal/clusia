@@ -88,7 +88,7 @@ test('the tour plays before the features: a muted looping video with the GIF as 
   for (const a of ['autoplay', 'muted', 'loop', 'playsinline', 'poster="assets/clusia-tour-poster.png"']) assert.ok(video.includes(a), a);
   assert.match(video, /aria-label="A tour of a Clúsia review[^"]+"/);
   assert.match(video, /<source src="assets\/clusia-tour\.mp4" type="video\/mp4">/);
-  assert.match(video, /<img src="assets\/clusia-tour\.gif" width="960" height="600" alt="A tour of a Clúsia review[^"]+">/);
+  assert.match(video, /<img src="assets\/clusia-tour\.gif" width="1280" height="800" alt="A tour of a Clúsia review[^"]+">/);
 });
 
 test('the way on links every feature and the screens', () => {
