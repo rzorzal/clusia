@@ -220,6 +220,10 @@ Clúsia is a Rust workspace with four programs that talk over a local Unix socke
 
 [`AGENTS.md`](AGENTS.md) maps the crates. [`docs/daemon.md`](docs/daemon.md) covers the daemon, and [`docs/harness-protocol.md`](docs/harness-protocol.md) the protocol a custom agent command speaks.
 
+## Free, for good
+
+Every feature of Clúsia is free and Apache-2.0, and nothing free will ever move behind a payment. Money can buy a person's time (onboarding, priority answers, training), never a capability. The full promise is in [`PROMISE.md`](PROMISE.md). If Clúsia saves you time, you can [sponsor it on GitHub](https://github.com/sponsors/rzorzal).
+
 ## Contributing
 
 Issues and pull requests are welcome. [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to build, how to run the gate and where to start; [`AGENTS.md`](AGENTS.md) has the rules the code follows. The window runs on demo data, with no daemon and nothing saved, with `target/debug/clusia-app --demo --dark`.
