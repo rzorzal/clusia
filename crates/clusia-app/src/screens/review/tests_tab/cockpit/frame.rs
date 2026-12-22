@@ -503,14 +503,20 @@ pub fn load_cockpit(
     }
 }
 
-/// Whether a region of the screen has anything to compare.
+/// Whether a region of the screen has anything to compare: one of the models it is drawn from
+/// moved, or the screen was just spawned (the review shown again) and has nothing drawn yet.
 pub fn regions_changed(
     tabs: Res<ReviewTabs>,
     model: Res<Model>,
     tests: Res<TestsModels>,
     cockpit: Res<CockpitModels>,
+    fresh: Query<(), Added<CockpitBody>>,
 ) -> bool {
-    tabs.is_changed() || model.is_changed() || tests.is_changed() || cockpit.is_changed()
+    tabs.is_changed()
+        || model.is_changed()
+        || tests.is_changed()
+        || cockpit.is_changed()
+        || !fresh.is_empty()
 }
 
 pub fn fill_header(
@@ -853,6 +859,7 @@ mod tests {
     use crate::ui::spinner::Spinner;
     use bevy::input::ButtonInput;
     use bevy::input::keyboard::KeyCode;
+    use clusia_protocol::WindowTarget;
 
     fn entry_app() -> (App, PrRef) {
         let mut app = testing::app(crate::fixture::demo(NOW));
@@ -1239,6 +1246,53 @@ mod tests {
         testing::settle(&mut app);
         assert!(testing::shows(&mut app, "● preparing…"));
         assert_eq!(testing::count::<Spinner>(&mut app), 1);
+    }
+
+    /// The texts drawn under the first `C`.
+    fn texts_under<C: Component>(app: &mut App) -> Vec<String> {
+        let root = testing::find::<C>(app, |_| true);
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            if let Some(t) = app.world().get::<Text>(e) {
+                out.push(t.0.clone());
+            }
+            stack.extend(app.world().get::<Children>(e).into_iter().flatten());
+        }
+        out
+    }
+
+    #[test]
+    fn coming_back_to_a_review_on_the_cockpit_draws_every_region_again() {
+        let (mut app, pr) = opened(DemoCockpit::Scenario);
+        assert!(!texts_under::<CockpitHeaderBar>(&mut app).is_empty());
+        app.world_mut()
+            .write_message(crate::bridge::ShowRequested(WindowTarget::Home));
+        testing::settle(&mut app);
+        assert_eq!(testing::count::<CockpitBody>(&mut app), 0);
+        // Nothing the regions are drawn from moves while the window is back on the review.
+        app.world_mut()
+            .write_message(crate::bridge::ShowRequested(WindowTarget::Review {
+                pr: pr.clone(),
+            }));
+        testing::settle(&mut app);
+        assert_eq!(testing::count::<CockpitBody>(&mut app), 1);
+        for (region, texts) in [
+            ("header", texts_under::<CockpitHeaderBar>(&mut app)),
+            ("list", texts_under::<CockpitList>(&mut app)),
+            ("center", texts_under::<CockpitCenter>(&mut app)),
+            ("compare", texts_under::<CockpitCompare>(&mut app)),
+        ] {
+            assert!(!texts.is_empty(), "the {region} is blank");
+        }
+        let input = testing::find::<super::super::copilot::CopilotInputRow>(&mut app, |_| true);
+        assert!(
+            app.world()
+                .get::<Children>(input)
+                .is_some_and(|c| !c.is_empty()),
+            "the copilot's input row is blank"
+        );
+        assert!(texts_under::<CockpitHeaderBar>(&mut app).contains(&"QA cockpit".to_string()));
     }
 
     #[test]

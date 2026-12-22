@@ -217,14 +217,20 @@ pub fn input_drawn(model: &CockpitModel, agent: &str, now: i64) -> InputDrawn {
     }
 }
 
-/// Whether the copilot's region has anything to compare.
+/// Whether the copilot's region has anything to compare: one of the models it is drawn from
+/// moved, or its shell was just spawned and has nothing drawn yet.
 pub fn copilot_changed(
     tabs: Res<ReviewTabs>,
     model: Res<Model>,
     cockpit: Res<CockpitModels>,
     functions: Res<FunctionsModels>,
+    fresh: Query<(), Added<CopilotShell>>,
 ) -> bool {
-    tabs.is_changed() || model.is_changed() || cockpit.is_changed() || functions.is_changed()
+    tabs.is_changed()
+        || model.is_changed()
+        || cockpit.is_changed()
+        || functions.is_changed()
+        || !fresh.is_empty()
 }
 
 const HEADING: Type = Type {
