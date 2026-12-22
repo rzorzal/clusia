@@ -504,9 +504,11 @@ const HEADING: Type = Type {
     weight: 700,
     ..Type::STRONG
 };
-/// The widths of a value column and of the Δ column.
+/// The widths of a value column and of the Δ column. A Δ in words ("not measured") takes the
+/// wider column, over two lines, in every row of its table so the columns stay aligned.
 const VALUE_W: f32 = 90.0;
 const DELTA_W: f32 = 46.0;
+const DELTA_WORDS_W: f32 = 68.0;
 const NOTE: Type = Type::META.size(11.5);
 
 fn draw_compare(p: &mut Spawner, fonts: &UiFonts, pr: &PrRef, drawn: &CompareDrawn) {
@@ -627,16 +629,18 @@ fn draw_table(p: &mut Spawner, fonts: &UiFonts, rows: &[TableRow]) {
             delta: Cell::plain("Δ".into(), Swatch::Faint),
             faint: true,
         };
-        table_row(t, fonts, &head, true);
+        let words = rows.iter().any(|r| r.delta.value.contains(' '));
+        let delta_w = if words { DELTA_WORDS_W } else { DELTA_W };
+        table_row(t, fonts, &head, true, delta_w);
         for row in rows {
-            table_row(t, fonts, row, false);
+            table_row(t, fonts, row, false, delta_w);
         }
     });
 }
 
-/// A row: the label takes what the three fixed columns leave. Labels are the table's own short
-/// names and values the core's short texts, so none of them wraps.
-fn table_row(p: &mut Spawner, fonts: &UiFonts, row: &TableRow, head: bool) {
+/// A row: the label takes what the three fixed columns leave and wraps in it. Values are the
+/// core's short texts and never wrap; a Δ in words wraps inside its column.
+fn table_row(p: &mut Spawner, fonts: &UiFonts, row: &TableRow, head: bool, delta_w: f32) {
     let size = if head { 11.5 } else { 13.0 };
     p.spawn((
         Node {
@@ -665,10 +669,10 @@ fn table_row(p: &mut Spawner, fonts: &UiFonts, row: &TableRow, head: bool) {
                 .size(size)
                 .ink(if row.faint { Swatch::Faint } else { Swatch::Fg }),
         ));
-        for (cell, width) in [
-            (&row.main, VALUE_W),
-            (&row.pr, VALUE_W),
-            (&row.delta, DELTA_W),
+        for (cell, width, wraps) in [
+            (&row.main, VALUE_W, false),
+            (&row.pr, VALUE_W, false),
+            (&row.delta, delta_w, true),
         ] {
             r.spawn((
                 Node {
@@ -687,7 +691,11 @@ fn table_row(p: &mut Spawner, fonts: &UiFonts, row: &TableRow, head: bool) {
                         cell.value.clone(),
                         Type::BODY.size(size).ink(cell.ink),
                     ),
-                    TextLayout::no_wrap(),
+                    if wraps {
+                        TextLayout::new(Justify::Right, LineBreak::WordBoundary)
+                    } else {
+                        TextLayout::no_wrap()
+                    },
                 ));
                 if let Some(spread) = &cell.spread {
                     c.spawn((
@@ -727,7 +735,7 @@ pub fn register(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use bevy::math::UVec2;
-    use clusia_core::cockpit::{CockpitView, ItemKind, ItemRef};
+    use clusia_core::cockpit::{CockpitView, Delta, DeltaLabel, ItemKind, ItemRef};
 
     use super::super::CockpitModal;
     use super::super::center::support::{self, REFRESH, scenario_item};
@@ -1102,11 +1110,30 @@ mod tests {
 
     #[test]
     fn no_table_cell_runs_past_its_column() {
-        for state in [DemoCockpit::Scenario, DemoCockpit::BenchRunning] {
+        for (state, unmeasured_main) in [
+            (DemoCockpit::Scenario, false),
+            (DemoCockpit::BenchRunning, false),
+            (DemoCockpit::Scenario, true),
+        ] {
             let mut app = testing::layout_app(crate::fixture::demo(NOW), UVec2::new(1280, 800));
             let pr = testing::open_ready(&mut app, false);
             testing::set_section(&mut app, &pr, crate::review_state::ReviewSection::Tests);
-            let view = demo_cockpit(NOW, state);
+            let mut view = demo_cockpit(NOW, state);
+            if unmeasured_main {
+                // Main failed every round: nothing of it was measured.
+                let c = steady(&mut view);
+                c.main.pass = Some(PassCount {
+                    passed: 0,
+                    rounds: 3,
+                });
+                for row in &mut c.rows {
+                    row.main = None;
+                    row.delta = Delta {
+                        label: DeltaLabel::NotMeasured,
+                        percent: None,
+                    };
+                }
+            }
             let item = match state {
                 DemoCockpit::BenchRunning => ItemRef {
                     kind: ItemKind::Bench,
@@ -1119,6 +1146,9 @@ mod tests {
             testing::settle(&mut app);
             if state == DemoCockpit::BenchRunning {
                 assert!(has(&mut app, "21.9 M") && has(&mut app, "21.1 M"));
+            }
+            if unmeasured_main {
+                assert!(has(&mut app, "0 of 3") && has(&mut app, "not measured"));
             }
             let region = testing::find::<CockpitCompare>(&mut app, |_| true);
             let cells = cell_boxes(&app, region);
