@@ -3,7 +3,9 @@
 //! [`FakeClaude::install`] writes an executable shell script into a folder. Every run of the
 //! script records its arguments, environment, working folder and process id under
 //! `calls/<n>/`, then replays the [`Turn`] of that call (the n-th call plays the n-th turn, and
-//! the last turn repeats). `--version` is answered without being recorded.
+//! the last turn repeats). A [`Script::route`] picks a turn by the prompt instead, for calls that
+//! run at once and so start in no fixed order; a call a route takes does not count in that
+//! numbering. `--version` is answered without being recorded.
 //!
 //! The fake keeps what each session was asked: every run appends its `-p` prompt to the file of
 //! its session (the id after `--session-id`, else the one after `--resume`). A run with
@@ -245,18 +247,32 @@ pub fn suggestion_block(json: serde_json::Value) -> String {
 #[derive(Debug, Clone)]
 pub struct Script {
     turns: Vec<Turn>,
+    /// Turns picked by a text of the prompt, before the call's number is.
+    routes: Vec<(String, Turn)>,
 }
 
 impl Script {
     /// Every call plays `turn`.
     pub fn one(turn: Turn) -> Self {
-        Self { turns: vec![turn] }
+        Self::turns(vec![turn])
     }
 
     /// Call n plays `turns[n - 1]`; calls past the end repeat the last turn.
     pub fn turns(turns: Vec<Turn>) -> Self {
         assert!(!turns.is_empty(), "a script needs at least one turn");
-        Self { turns }
+        Self {
+            turns,
+            routes: Vec::new(),
+        }
+    }
+
+    /// Every call whose `-p` prompt holds `needle` plays `turn`. The first route added that
+    /// matches wins. The calls no route takes play `turns` in their own order: the n-th of them
+    /// plays the n-th turn.
+    pub fn route(mut self, needle: &str, turn: Turn) -> Self {
+        assert!(!needle.is_empty(), "a route needs a text to find");
+        self.routes.push((needle.to_string(), turn));
+        self
     }
 }
 
@@ -285,51 +301,14 @@ impl FakeClaude {
     /// Writes the fake into `dir` (which must exist) and returns the path of its executable.
     pub fn install(dir: &Path, script: Script) -> PathBuf {
         fs::create_dir_all(dir.join("calls")).expect("create calls dir");
+        fs::create_dir_all(dir.join("numbered")).expect("create numbered dir");
         for (i, turn) in script.turns.iter().enumerate() {
-            let k = i + 1;
-            let body: String = turn.lines.iter().map(|l| format!("{l}\n")).collect();
-            fs::write(dir.join(format!("turn-{k}.jsonl")), body).expect("write turn lines");
-            fs::write(dir.join(format!("turn-{k}.stderr")), &turn.stderr).expect("write stderr");
-            let conf = format!(
-                "delay={}.{:03}\ncode={}\nhang={}\nignore_term={}\nasks={}\n",
-                turn.delay_ms / 1000,
-                turn.delay_ms % 1000,
-                turn.exit,
-                if turn.hang { "1" } else { "" },
-                if turn.ignore_term { "1" } else { "" },
-                turn.asks.len(),
-            );
-            for (n, (tool, input)) in turn.asks.iter().enumerate() {
-                let n = n + 1;
-                let call = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": n + 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "approve",
-                        "arguments": {
-                            "tool_name": tool,
-                            "input": input,
-                            "tool_use_id": format!("toolu_fake_{k}_{n}"),
-                        },
-                    },
-                });
-                fs::write(dir.join(format!("turn-{k}.ask-{n}.call")), call.to_string())
-                    .expect("write ask call");
-                fs::write(dir.join(format!("turn-{k}.ask-{n}.tool")), tool)
-                    .expect("write ask tool");
-                let denial = serde_json::json!({
-                    "tool_name": tool,
-                    "tool_use_id": format!("toolu_fake_{k}_{n}"),
-                    "tool_input": input,
-                });
-                fs::write(
-                    dir.join(format!("turn-{k}.ask-{n}.denial")),
-                    denial.to_string(),
-                )
-                .expect("write ask denial");
-            }
-            fs::write(dir.join(format!("turn-{k}.conf")), conf).expect("write turn conf");
+            write_turn(dir, &(i + 1).to_string(), turn);
+        }
+        for (i, (needle, turn)) in script.routes.iter().enumerate() {
+            let name = format!("r{}", i + 1);
+            fs::write(dir.join(format!("route-{}.needle", i + 1)), needle).expect("write needle");
+            write_turn(dir, &name, turn);
         }
         let program = dir.join("claude");
         let text = SCRIPT.replace("__TOTAL__", &script.turns.len().to_string());
@@ -495,21 +474,58 @@ fn read_answer(line: &str) -> Option<PermissionAnswer> {
     })
 }
 
+/// Writes the files of `turn` as turn `k` (`turn-<k>.*`).
+fn write_turn(dir: &Path, k: &str, turn: &Turn) {
+    let body: String = turn.lines.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join(format!("turn-{k}.jsonl")), body).expect("write turn lines");
+    fs::write(dir.join(format!("turn-{k}.stderr")), &turn.stderr).expect("write stderr");
+    let conf = format!(
+        "delay={}.{:03}\ncode={}\nhang={}\nignore_term={}\nasks={}\n",
+        turn.delay_ms / 1000,
+        turn.delay_ms % 1000,
+        turn.exit,
+        if turn.hang { "1" } else { "" },
+        if turn.ignore_term { "1" } else { "" },
+        turn.asks.len(),
+    );
+    for (n, (tool, input)) in turn.asks.iter().enumerate() {
+        let n = n + 1;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": n + 1,
+            "method": "tools/call",
+            "params": {
+                "name": "approve",
+                "arguments": {
+                    "tool_name": tool,
+                    "input": input,
+                    "tool_use_id": format!("toolu_fake_{k}_{n}"),
+                },
+            },
+        });
+        fs::write(dir.join(format!("turn-{k}.ask-{n}.call")), call.to_string())
+            .expect("write ask call");
+        fs::write(dir.join(format!("turn-{k}.ask-{n}.tool")), tool).expect("write ask tool");
+        let denial = serde_json::json!({
+            "tool_name": tool,
+            "tool_use_id": format!("toolu_fake_{k}_{n}"),
+            "tool_input": input,
+        });
+        fs::write(
+            dir.join(format!("turn-{k}.ask-{n}.denial")),
+            denial.to_string(),
+        )
+        .expect("write ask denial");
+    }
+    fs::write(dir.join(format!("turn-{k}.conf")), conf).expect("write turn conf");
+}
+
 const SCRIPT: &str = r#"#!/bin/bash
 dir=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" = "--version" ]; then
   echo "2.1.294 (Claude Code)"
   exit 0
 fi
-n=1
-while ! mkdir "$dir/calls/$n" 2>/dev/null; do n=$((n + 1)); done
-: > "$dir/calls/$n/argv"
-[ $# -gt 0 ] && printf '%s\0' "$@" > "$dir/calls/$n/argv"
-env > "$dir/calls/$n/env"
-pwd > "$dir/calls/$n/cwd"
-echo $$ > "$dir/calls/$n/pid"
-k=$n
-[ "$k" -gt __TOTAL__ ] && k=__TOTAL__
 sid=""
 prev=""
 cfg=""
@@ -524,6 +540,28 @@ for a in "$@"; do
   if [ "$a" = "--fork-session" ]; then fork=1; fi
   prev=$a
 done
+# With routes, the turn is picked before the call is recorded, so a call seen in `calls/` has
+# its turn; without them, the n-th call plays the n-th turn.
+k=""
+r=1
+while [ -f "$dir/route-$r.needle" ]; do
+  needle=$(cat "$dir/route-$r.needle")
+  case "$prompt" in *"$needle"*) k="r$r"; break ;; esac
+  r=$((r + 1))
+done
+if [ -z "$k" ] && [ -f "$dir/route-1.needle" ]; then
+  k=1
+  while ! mkdir "$dir/numbered/$k" 2>/dev/null; do k=$((k + 1)); done
+fi
+n=1
+while ! mkdir "$dir/calls/$n" 2>/dev/null; do n=$((n + 1)); done
+: > "$dir/calls/$n/argv"
+[ $# -gt 0 ] && printf '%s\0' "$@" > "$dir/calls/$n/argv"
+env > "$dir/calls/$n/env"
+pwd > "$dir/calls/$n/cwd"
+echo $$ > "$dir/calls/$n/pid"
+[ -z "$k" ] && k=$n
+case "$k" in r*) ;; *) [ "$k" -gt __TOTAL__ ] && k=__TOTAL__ ;; esac
 if [ -n "$sid" ]; then
   mkdir -p "$dir/sessions"
   if [ -n "$fork" ] && [ -n "$parent" ] && [ -f "$dir/sessions/$parent" ]; then
@@ -612,6 +650,28 @@ mod tests {
             .env("FAKE_MARK", "present")
             .output()
             .expect("run the fake")
+    }
+
+    #[test]
+    fn a_route_picks_the_turn_by_the_prompt_and_the_rest_keep_their_own_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let script = Script::turns(vec![Turn::answer("first"), Turn::answer("second")])
+            .route("{\"key\":\"b\"", Turn::answer("routed"));
+        let program = FakeClaude::install(dir.path(), script);
+        let said = |prompt: &str| {
+            let out = run(&program, &["-p", prompt], work.path());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(said("draw {\"key\":\"b\"}").contains("routed"));
+        assert!(said("draw {\"key\":\"a\"}").contains("first"));
+        assert!(said("draw {\"key\":\"b\"} again").contains("routed"));
+        assert!(said("plan").contains("second"));
+        assert!(
+            said("plan again").contains("second"),
+            "the last turn repeats"
+        );
+        assert_eq!(FakeClaude::calls(dir.path()).len(), 5);
     }
 
     #[test]

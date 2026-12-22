@@ -1,7 +1,9 @@
 //! Diagrams of a change: a plan turn that picks up to eight diagrams, then one turn for each,
-//! every turn forked from the review's session like a check and sharing the places of the
-//! checks. A review has at most one run at a time. The version being drawn is on disk from the
-//! moment the plan is made, so an entry changes there as soon as it changes on screen.
+//! every turn forked from the review's session like a check. The diagrams of a plan are drawn
+//! at once, at most `DRAW_PLACES` turns across all reviews, in places of their own so they do
+//! not wait for the checks. A review has at most one run at a time. The version being drawn is
+//! on disk from the moment the plan is made, so an entry changes there as soon as it changes on
+//! screen; only the run itself writes it, in the plan's order of entries.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -41,7 +43,8 @@ use clusia_store::diagrams::{
     delete_diagrams, load_diagram_version, load_diagram_versions, load_latest_diagram_version,
     next_diagram_number, save_diagram_version,
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::agent_log;
 use crate::reviews;
@@ -55,6 +58,11 @@ const STOP_WAIT: Duration = Duration::from_secs(4);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// The longest reason an entry or a plan shows.
 const REASON_MAX: usize = 200;
+/// Diagram turns running at the same time across all reviews, and diagrams of one run drawn
+/// at once; the rest wait. Bounded so the agent's own rate limits are not run into.
+pub(crate) const DRAW_PLACES: usize = 4;
+/// The reason of an entry whose drawing broke inside the daemon.
+const DRAW_BROKE: &str = "The drawing stopped unexpectedly";
 
 /// What a run draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +104,8 @@ pub(crate) struct Diagrams {
     live: watch::Sender<usize>,
     closing: AtomicBool,
     runs: AtomicU64,
+    /// The places every diagram turn waits for one of.
+    places: Arc<Semaphore>,
 }
 
 impl Default for Diagrams {
@@ -105,6 +115,7 @@ impl Default for Diagrams {
             live: watch::channel(0).0,
             closing: AtomicBool::new(false),
             runs: AtomicU64::new(0),
+            places: Arc::new(Semaphore::new(DRAW_PLACES)),
         }
     }
 }
@@ -150,14 +161,6 @@ impl Diagrams {
     /// The version the run of `pr` writes, if it has begun one.
     fn writing(&self, pr: &PrRef) -> Option<u32> {
         self.with(pr, |entry| entry.run.as_ref().and_then(|r| r.writing))
-    }
-
-    fn set_state(&self, pr: &PrRef, run: u64, state: DiagramsState) {
-        self.with(pr, |entry| {
-            if let Some(r) = entry.run.as_mut().filter(|r| r.id == run) {
-                r.state = state;
-            }
-        });
     }
 
     /// Ends run `run`, leaving `failed` as the reason; `false` when that run is not the
@@ -483,7 +486,7 @@ async fn ask(
         fresh_prompt: Some(prompts.1),
         session: SessionSource::Fork,
         origin: TurnOrigin::Diagrams,
-        places: crate::checks::places(shared),
+        places: shared.diagrams.places.clone(),
         limit: Some(job.limit),
         stop: job.stop.clone(),
     };
@@ -618,13 +621,20 @@ const MAP_TOO_LARGE: &str = "The map is too large to keep.";
 /// Validation's own reason for a plan with no family left.
 const UNTRACED: &str = "No word of this change could be traced.";
 
-/// Tells the windows what the entry being drawn does now.
-fn tell_step(shared: &Shared, pr: &PrRef, job: &Job, step: &str) {
+/// Tells the windows what entry `key` does now. The progress names `key` from then on, until it
+/// is over, so the step is read with the entry it belongs to.
+fn tell_step(shared: &Shared, pr: &PrRef, job: &Job, key: &str, step: &str) {
     let state = shared.diagrams.with(pr, |entry| {
         let run = entry.run.as_mut().filter(|r| r.id == job.run)?;
-        let DiagramsState::Drawing { step: now, .. } = &mut run.state else {
+        let DiagramsState::Drawing {
+            key: shown,
+            step: now,
+            ..
+        } = &mut run.state
+        else {
             return None;
         };
+        *shown = key.to_string();
         *now = Some(step.to_string());
         Some(run.state.clone())
     });
@@ -769,7 +779,7 @@ async fn draw_keywords(
         Err(Halt::Failed(reason)) => return failed(reason),
         Err(Halt::Over(why)) => return Err(why),
     };
-    tell_step(shared, pr, job, STEP_FINDING);
+    tell_step(shared, pr, job, KEYWORDS_KEY, STEP_FINDING);
     let repo = shared.paths.worktree_for(pr);
     // The search reads the commit, but the attributes that leave files out come from the
     // worktree, which must still be at that commit.
@@ -794,7 +804,7 @@ async fn draw_keywords(
     };
     let files = unless_stopped(&job.stop, files_with_hits(&repo, job, &found.hits)).await?;
     let sent: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
-    tell_step(shared, pr, job, STEP_PLACING);
+    tell_step(shared, pr, job, KEYWORDS_KEY, STEP_PLACING);
     let place_prompt = |_forked: bool| placement_prompt(&plan, &files);
     let placed = ask_checked(shared, pr, job, Some(KEYWORDS_KEY), &place_prompt, |text| {
         extract_keyword_placement(text).and_then(|raw| validate_placement(raw, &plan, &sent))
@@ -836,50 +846,149 @@ async fn draw_keywords(
     })
 }
 
-/// Draws entries `from..` of `version`, one after the other.
-async fn draw_entries(
-    shared: &Arc<Shared>,
+/// Tells the windows how far run `job` is: `done` of `total` entries over, while `drawing` (in
+/// the plan's order) are drawn. The entry it names stays the one it named while that one is
+/// still drawn, with its step; else it is the first of `drawing`. With nothing drawn, or nothing
+/// new to say, it tells nothing.
+fn tell_progress(
+    shared: &Shared,
     pr: &PrRef,
     job: &Job,
-    version: &mut DiagramVersion,
-    earlier: &[DiagramVersion],
-    range: std::ops::Range<usize>,
-) -> End {
-    let total = u32::try_from(range.len()).unwrap_or(u32::MAX);
-    for (done, index) in (0u32..).zip(range.clone()) {
-        let moved = current_head(shared, pr).is_some_and(|head| head != job.head);
-        let over = if job.stop.fired() {
-            Some(job.stop.why())
-        } else {
-            moved.then_some(Why::Superseded)
+    (done, total): (u32, u32),
+    drawing: &[String],
+) {
+    let Some(first) = drawing.first() else {
+        return;
+    };
+    let state = shared.diagrams.with(pr, |entry| {
+        let run = entry.run.as_mut().filter(|r| r.id == job.run)?;
+        let (key, step) = match &run.state {
+            DiagramsState::Drawing { key, step, .. } if drawing.contains(key) => {
+                (key.clone(), step.clone())
+            }
+            DiagramsState::Idle
+            | DiagramsState::Planning
+            | DiagramsState::Drawing { .. }
+            | DiagramsState::Failed { .. } => (first.clone(), None),
         };
-        if let Some(why) = over {
-            abandon(shared, pr, job, version, index, why).await;
-            return End::Over(why);
-        }
-        let key = version.entries[index].plan.key.clone();
-        let state = DiagramsState::Drawing {
+        let next = DiagramsState::Drawing {
             done,
             total,
             key,
-            step: None,
+            step,
         };
-        shared.diagrams.set_state(pr, job.run, state.clone());
-        tell_state(shared, pr, state);
-        if !settle_entry(shared, pr, job, version, index, EntryState::Drawing).await {
-            return End::Over(Why::Ended);
+        if run.state == next {
+            return None;
         }
-        match draw_entry(shared, pr, job, version, earlier, index).await {
+        run.state = next;
+        Some(run.state.clone())
+    });
+    if let Some(state) = state {
+        tell_state(shared, pr, state);
+    }
+}
+
+/// The keys of the entries at `indices` of `version`, in the plan's order.
+fn keys_at(version: &DiagramVersion, indices: &BTreeSet<usize>) -> Vec<String> {
+    indices
+        .iter()
+        .map(|&i| version.entries[i].plan.key.clone())
+        .collect()
+}
+
+/// The review ended under the run: every turn still out is stopped and waited for, so none
+/// outlives the run.
+async fn wind_down(job: &Job, flight: &mut JoinSet<(usize, Result<EntryState, Why>)>) -> End {
+    if !job.stop.fired() {
+        job.stop.fire(Why::Ended);
+    }
+    while flight.join_next().await.is_some() {}
+    End::Over(Why::Ended)
+}
+
+/// Draws entries `range` of `version`, up to `DRAW_PLACES` at once. Each drawing is a task of
+/// its own that reads a copy of the plan; only this loop changes `version`, entry by entry as
+/// they end, so the entries keep the plan's order whatever order they end in. A stop ends every
+/// drawing still out; a new head starts no more and lets those out finish.
+async fn draw_entries(
+    shared: &Arc<Shared>,
+    pr: &PrRef,
+    job: &Arc<Job>,
+    version: &mut DiagramVersion,
+    earlier: Arc<[DiagramVersion]>,
+    range: std::ops::Range<usize>,
+) -> End {
+    let total = u32::try_from(range.len()).unwrap_or(u32::MAX);
+    let plan = Arc::new(version.clone());
+    let mut queue = range.clone();
+    let mut flight: JoinSet<(usize, Result<EntryState, Why>)> = JoinSet::new();
+    let mut tasks: HashMap<tokio::task::Id, usize> = HashMap::new();
+    let mut drawing: BTreeSet<usize> = BTreeSet::new();
+    let mut done = 0u32;
+    let mut over: Option<Why> = None;
+    loop {
+        while over.is_none() && flight.len() < DRAW_PLACES && !queue.is_empty() {
+            let moved = current_head(shared, pr).is_some_and(|head| head != job.head);
+            over = if job.stop.fired() {
+                Some(job.stop.why())
+            } else {
+                moved.then_some(Why::Superseded)
+            };
+            if over.is_some() {
+                break;
+            }
+            let Some(index) = queue.next() else {
+                break;
+            };
+            drawing.insert(index);
+            tell_progress(shared, pr, job, (done, total), &keys_at(version, &drawing));
+            if !settle_entry(shared, pr, job, version, index, EntryState::Drawing).await {
+                return wind_down(job, &mut flight).await;
+            }
+            let (shared, pr, job, plan, earlier) = (
+                shared.clone(),
+                pr.clone(),
+                job.clone(),
+                plan.clone(),
+                earlier.clone(),
+            );
+            let task = flight.spawn(async move {
+                let state = draw_entry(&shared, &pr, &job, &plan, &earlier, index).await;
+                (index, state)
+            });
+            tasks.insert(task.id(), index);
+        }
+        let Some(joined) = flight.join_next_with_id().await else {
+            break;
+        };
+        let (index, result) = match joined {
+            Ok((_, out)) => out,
+            Err(e) => {
+                tracing::error!(pr = %pr, error = %e, "a diagram's drawing failed inside the daemon");
+                let Some(&index) = tasks.get(&e.id()) else {
+                    continue;
+                };
+                let reason = DRAW_BROKE.to_string();
+                (index, Ok(EntryState::Failed { reason }))
+            }
+        };
+        drawing.remove(&index);
+        match result {
             Ok(state) => {
                 if !settle_entry(shared, pr, job, version, index, state).await {
-                    return End::Over(Why::Ended);
+                    return wind_down(job, &mut flight).await;
                 }
+                done += 1;
+                tell_progress(shared, pr, job, (done, total), &keys_at(version, &drawing));
             }
             Err(why) => {
-                abandon(shared, pr, job, version, index, why).await;
-                return End::Over(why);
+                over.get_or_insert(why);
             }
         }
+    }
+    if let Some(why) = over {
+        abandon(shared, pr, job, version, range.start, why).await;
+        return End::Over(why);
     }
     version.phase = VersionPhase::Done;
     if !keep(shared, pr, job, version).await {
@@ -889,7 +998,7 @@ async fn draw_entries(
 }
 
 /// The plan turn, then every diagram of the plan as a new version.
-async fn draw_all(shared: &Arc<Shared>, pr: &PrRef, job: &Job) -> End {
+async fn draw_all(shared: &Arc<Shared>, pr: &PrRef, job: &Arc<Job>) -> End {
     let earlier = versions_of(shared, pr);
     // The agent never sees the keywords entry: it would have to copy it, and it is not the
     // agent's to plan.
@@ -951,11 +1060,11 @@ async fn draw_all(shared: &Arc<Shared>, pr: &PrRef, job: &Job) -> End {
         },
     );
     let count = version.entries.len();
-    draw_entries(shared, pr, job, &mut version, &earlier, 0..count).await
+    draw_entries(shared, pr, job, &mut version, earlier.into(), 0..count).await
 }
 
 /// One entry of the latest version, drawn again.
-async fn draw_one(shared: &Arc<Shared>, pr: &PrRef, job: &Job, key: &str) -> End {
+async fn draw_one(shared: &Arc<Shared>, pr: &PrRef, job: &Arc<Job>, key: &str) -> End {
     let mut earlier = versions_of(shared, pr);
     let Some(mut version) = earlier.pop().map(DiagramVersion::recovered) else {
         return End::Refused("There are no diagrams to draw again".to_string());
@@ -971,7 +1080,15 @@ async fn draw_one(shared: &Arc<Shared>, pr: &PrRef, job: &Job, key: &str) -> End
     if !settle_entry(shared, pr, job, &mut version, index, EntryState::Waiting).await {
         return End::Over(Why::Ended);
     }
-    draw_entries(shared, pr, job, &mut version, &earlier, index..index + 1).await
+    draw_entries(
+        shared,
+        pr,
+        job,
+        &mut version,
+        earlier.into(),
+        index..index + 1,
+    )
+    .await
 }
 
 /// Runs a job to its end, and settles it whatever happens inside.
@@ -989,6 +1106,7 @@ async fn drive(_live: Live, shared: Arc<Shared>, pr: PrRef, job: Job) {
 }
 
 async fn execute(shared: Arc<Shared>, pr: PrRef, job: Job) {
+    let job = Arc::new(job);
     let end = match &job.mode {
         Mode::All => draw_all(&shared, &pr, &job).await,
         Mode::One(key) => draw_one(&shared, &pr, &job, key).await,
@@ -1577,6 +1695,43 @@ mod tests {
         drawing(key, "first drawing")
     }
 
+    /// What only the draw prompt of `key` holds (and its repair, which holds it whole): the
+    /// diagrams of a plan are drawn at once, so their turns are picked by it, not by order.
+    fn to_draw(key: &str) -> String {
+        format!("The diagram to draw (data): {{\"key\":\"{key}\"")
+    }
+
+    /// What only a repair prompt holds.
+    const TO_REPAIR: &str = "Your previous answer was not accepted";
+
+    /// A plan of `keys`, and each of them drawn by `turn`.
+    fn routed(keys: &[&str], turn: impl Fn(&str) -> Turn) -> Script {
+        keys.iter()
+            .fold(Script::turns(vec![plan_turn(keys)]), |script, key| {
+                script.route(&to_draw(key), turn(key))
+            })
+    }
+
+    /// Waits until the latest version of review `n` has `count` entries that are over.
+    async fn over_in(shared: &Shared, n: u64, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let over = versions_of(shared, &pr(n)).pop().map_or(0, |v| {
+                    states(&v)
+                        .iter()
+                        .filter(|s| matches!(**s, "ready" | "failed"))
+                        .count()
+                });
+                if over >= count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the entries end");
+    }
+
     async fn calls(fake: &tempfile::TempDir, count: usize) -> Vec<Call> {
         let dir = fake.path().to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -1648,11 +1803,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plan_then_one_turn_per_diagram() {
-        let script = Script::turns(vec![
-            plan_turn(&["flow", "graph"]),
-            draw_turn("flow"),
-            draw_turn("graph"),
-        ]);
+        let script = routed(&["flow", "graph"], draw_turn);
         let (_home, fake, shared) = drawn(script, &["flow", "graph"]).await;
         let version = latest(&shared, 1);
         assert_eq!(version.number, 1);
@@ -1666,16 +1817,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_draw_prompts_carry_their_entry_and_the_plan_prompt_none() {
-        let script = Script::turns(vec![
-            plan_turn(&["flow", "graph"]),
-            draw_turn("flow"),
-            draw_turn("graph"),
-        ]);
+        let script = routed(&["flow", "graph"], draw_turn);
         let (_home, fake, _shared) = drawn(script, &["flow", "graph"]).await;
         let calls = FakeClaude::calls(fake.path());
         let prompts: Vec<String> = calls.iter().map(prompt_of).collect();
-        assert!(prompts[1].contains("flow"), "{}", prompts[1]);
-        assert!(prompts[2].contains("graph"), "{}", prompts[2]);
+        assert!(
+            !prompts[0].contains("The diagram to draw"),
+            "{}",
+            prompts[0]
+        );
+        for key in ["flow", "graph"] {
+            let carrying = prompts[1..]
+                .iter()
+                .filter(|p| p.contains(&to_draw(key)))
+                .count();
+            assert_eq!(carrying, 1, "one draw prompt carries {key}");
+        }
     }
 
     #[tokio::test]
@@ -1742,12 +1899,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_drawing_that_stays_unreadable_fails_only_its_entry() {
-        let script = Script::turns(vec![
-            plan_turn(&["flow", "graph"]),
-            Turn::answer("no block"),
-            Turn::answer("still no block"),
-            draw_turn("graph"),
-        ]);
+        let script = Script::turns(vec![plan_turn(&["flow", "graph"])])
+            .route(TO_REPAIR, Turn::answer("still no block"))
+            .route(&to_draw("flow"), Turn::answer("no block"))
+            .route(&to_draw("graph"), draw_turn("graph"));
         let (_home, fake, shared) = drawn(script, &["flow", "graph"]).await;
         let version = latest(&shared, 1);
         assert_eq!(states(&version), ["failed", "ready"]);
@@ -1853,23 +2008,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_between_entries_marks_the_rest_not_drawn_and_retry_works() {
+    async fn stopping_while_entries_are_drawn_stops_them_all_and_retry_works() {
+        // `graph` is the only turn no route takes after the plan: its first drawing hangs, its
+        // retry draws.
         let script = Script::turns(vec![
             plan_turn(&["flow", "graph", "states"]),
-            draw_turn("flow"),
             Turn::hanging(),
             drawing("graph", "retried"),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"))
+        .route(&to_draw("states"), Turn::hanging());
         let (_home, fake, shared) = lab(script, 1, |_| {});
         let _ = run(&shared, &pr(1)).await;
-        let pid = calls(&fake, 3).await[2].pid;
+        let pids: Vec<u32> = calls(&fake, 4).await.iter().map(|c| c.pid).collect();
+        over_in(&shared, 1, 1).await;
         let _ = stop(&shared, &pr(1));
         settled(&shared, 1).await;
         let stored = load_diagram_versions(&shared.paths, &pr(1));
         assert_eq!(stored.len(), 1, "the file stays readable");
         assert_eq!(states(&stored[0]), ["ready", "not drawn", "not drawn"]);
         assert_eq!(stored[0].phase, VersionPhase::Done);
-        assert!(!alive(pid));
+        for pid in pids {
+            assert!(!alive(pid), "every turn out was stopped");
+        }
         // Retry draws the entry again.
         assert!(matches!(
             run_one(&shared, &pr(1), "graph").await,
@@ -1885,10 +2046,12 @@ mod tests {
         let script = Script::turns(vec![plan_turn(&["flow", "graph"]), Turn::hanging()]);
         let (_home, fake, shared) = lab(script, 1, |_| {});
         let _ = run(&shared, &pr(1)).await;
-        let pid = calls(&fake, 2).await[1].pid;
+        let pids: Vec<u32> = calls(&fake, 3).await[1..].iter().map(|c| c.pid).collect();
         shutdown(&shared).await;
         assert!(!shared.diagrams.running(&pr(1)));
-        assert!(!alive(pid), "no process is left behind");
+        for pid in pids {
+            assert!(!alive(pid), "no process is left behind");
+        }
         let stored = load_diagram_versions(&shared.paths, &pr(1));
         assert_eq!(states(&stored[0]), ["not drawn", "not drawn"]);
         let Outcome::Err(refusal) = run(&shared, &pr(1)).await else {
@@ -1939,42 +2102,142 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_queue_is_shared_with_the_checks() {
-        let (_home, fake, shared) = lab(Script::one(Turn::hanging()), 3, |_| {});
+    async fn the_diagrams_do_not_wait_for_the_checks() {
+        let script = Script::turns(vec![Turn::hanging()]).route("diagrams", Turn::hanging());
+        let (_home, fake, shared) = lab(script, 3, |_| {});
         for n in 1..=2 {
             let _ = crate::checks::run(&shared, &pr(n), CheckKind::Security).await;
         }
         calls(&fake, 2).await;
         let _ = run(&shared, &pr(3)).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(
-            FakeClaude::calls(fake.path()).len(),
-            2,
-            "the plan waits for a place"
-        );
-        assert_eq!(
-            shared.diagrams.live_state(&pr(3)),
-            Some(DiagramsState::Planning)
-        );
-        let _ = crate::checks::stop(&shared, &pr(1), CheckKind::Security);
-        assert_eq!(
-            calls(&fake, 3).await.len(),
-            3,
-            "a free place starts the plan"
-        );
+        assert_eq!(calls(&fake, 3).await.len(), 3, "the plan starts at once");
         let _ = stop(&shared, &pr(3));
         settled(&shared, 3).await;
         crate::checks::shutdown(&shared).await;
     }
 
     #[tokio::test]
+    async fn the_diagrams_of_every_review_share_a_bounded_number_of_places() {
+        let keys = ["a", "b", "c", "d", "e"];
+        let (_home, fake, shared) = lab(routed(&keys, |_| Turn::hanging()), 2, |_| {});
+        let _ = run(&shared, &pr(1)).await;
+        assert_eq!(calls(&fake, 1 + DRAW_PLACES).await.len(), 1 + DRAW_PLACES);
+        let _ = run(&shared, &pr(2)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            FakeClaude::calls(fake.path()).len(),
+            1 + DRAW_PLACES,
+            "the fifth diagram and the other plan wait for a place"
+        );
+        assert_eq!(
+            shared.diagrams.live_state(&pr(2)),
+            Some(DiagramsState::Planning)
+        );
+        let _ = stop(&shared, &pr(1));
+        settled(&shared, 1).await;
+        assert_eq!(
+            calls(&fake, 2 + DRAW_PLACES).await.len(),
+            2 + DRAW_PLACES,
+            "a free place starts the plan"
+        );
+        let _ = stop(&shared, &pr(2));
+        settled(&shared, 2).await;
+    }
+
+    #[tokio::test]
+    async fn the_diagrams_of_a_plan_are_drawn_at_once_and_kept_in_the_plan_order() {
+        // Each drawing takes a second a line; drawn one after the other, the second would only
+        // start once the first is over.
+        let keys = ["a", "b", "c", "d"];
+        let script = routed(&keys, |key| draw_turn(key).delay_ms(1_000));
+        let (_home, fake, shared) = lab(script, 1, |_| {});
+        let _ = run(&shared, &pr(1)).await;
+        calls(&fake, 1 + keys.len()).await;
+        assert!(
+            states(&latest(&shared, 1)).iter().all(|s| *s == "drawing"),
+            "every drawing started before any ended"
+        );
+        let Some(DiagramsState::Drawing {
+            done, total, key, ..
+        }) = shared.diagrams.live_state(&pr(1))
+        else {
+            panic!("drawing");
+        };
+        assert_eq!((done, total, key.as_str()), (0, 4, "a"));
+        settled(&shared, 1).await;
+        let version = latest(&shared, 1);
+        let order: Vec<&str> = version
+            .entries
+            .iter()
+            .map(|e| e.plan.key.as_str())
+            .collect();
+        assert_eq!(
+            order, keys,
+            "the plan's order, whatever order they ended in"
+        );
+        assert_eq!(states(&version), ["ready"; 4]);
+        assert_eq!(version.phase, VersionPhase::Done);
+        assert_eq!(FakeClaude::calls(fake.path()).len(), 5);
+    }
+
+    #[tokio::test]
+    async fn the_progress_counts_drawings_in_the_order_they_end() {
+        // `b` ends first, then `a`, then `c`; `done` counts them in that order all the same.
+        let script = Script::turns(vec![plan_turn(&["a", "b", "c"])])
+            .route(&to_draw("a"), draw_turn("a").delay_ms(300))
+            .route(&to_draw("b"), draw_turn("b"))
+            .route(&to_draw("c"), draw_turn("c").delay_ms(900));
+        let (_home, _fake, shared) = lab(script, 1, |_| {});
+        let mut told = shared.events.subscribe();
+        let _ = run(&shared, &pr(1)).await;
+        settled(&shared, 1).await;
+        let mut seen = Vec::new();
+        loop {
+            match told.try_recv() {
+                Ok((
+                    _,
+                    Event::DiagramsChanged {
+                        state: DiagramsState::Drawing { done, total, .. },
+                        ..
+                    },
+                )) => seen.push((done, total)),
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        let mut counts: Vec<u32> = seen.iter().map(|(done, _)| *done).collect();
+        counts.dedup();
+        assert_eq!(
+            counts,
+            [0, 1, 2],
+            "nothing is told as drawn once all are over"
+        );
+        assert!(seen.iter().all(|(_, total)| *total == 3), "{seen:?}");
+        assert_eq!(states(&latest(&shared, 1)), ["ready", "ready", "ready"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_drawing_keeps_the_others_drawn_at_the_same_time() {
+        let script = Script::turns(vec![plan_turn(&["a", "b", "c"])])
+            .route(&to_draw("b"), Turn::answer("no block"))
+            .route(&to_draw("a"), draw_turn("a").delay_ms(200))
+            .route(&to_draw("c"), draw_turn("c").delay_ms(200));
+        let (_home, _fake, shared) = drawn(script, &["a", "b", "c"]).await;
+        let version = latest(&shared, 1);
+        assert_eq!(states(&version), ["ready", "failed", "ready"]);
+        assert_eq!(version.phase, VersionPhase::Done);
+        assert_eq!(shared.diagrams.live_state(&pr(1)), None);
+    }
+
+    #[tokio::test]
     async fn a_redraw_replaces_one_entry_of_the_latest_version() {
+        // `flow` is drawn by the turns no route takes: first, then again.
         let script = Script::turns(vec![
             plan_turn(&["flow", "graph"]),
             draw_turn("flow"),
-            draw_turn("graph"),
             drawing("flow", "second drawing"),
-        ]);
+        ])
+        .route(&to_draw("graph"), draw_turn("graph"));
         let (_home, fake, shared) = drawn(script, &["flow", "graph"]).await;
         assert!(matches!(
             run_one(&shared, &pr(1), "flow").await,
@@ -2043,19 +2306,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_commits_during_a_run_leave_the_rest_not_drawn() {
-        let script = Script::turns(vec![
-            plan_turn(&["flow", "graph"]),
-            draw_turn("flow").delay_ms(300),
-            draw_turn("graph"),
-        ]);
+    async fn new_commits_during_a_run_let_the_drawings_out_end_and_start_no_more() {
+        let keys = ["a", "b", "c", "d", "e"];
+        let script = routed(&keys, |key| draw_turn(key).delay_ms(300));
         let (_home, fake, shared) = lab(script, 1, |_| {});
         let _ = run(&shared, &pr(1)).await;
-        calls(&fake, 2).await;
+        calls(&fake, 1 + DRAW_PLACES).await;
         set_head(&shared, 1, "h2");
         settled(&shared, 1).await;
-        assert_eq!(states(&latest(&shared, 1)), ["ready", "not drawn"]);
-        assert_eq!(FakeClaude::calls(fake.path()).len(), 2);
+        assert_eq!(
+            states(&latest(&shared, 1)),
+            ["ready", "ready", "ready", "ready", "not drawn"]
+        );
+        assert_eq!(FakeClaude::calls(fake.path()).len(), 1 + DRAW_PLACES);
     }
 
     #[tokio::test]
@@ -2168,24 +2431,25 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_during_a_repair_turn_leaves_the_entry_not_drawn_and_no_process() {
-        let script = Script::turns(vec![
-            plan_turn(&["flow", "graph"]),
-            Turn::answer("no block"),
-            Turn::hanging(),
-        ]);
+        let script = Script::turns(vec![plan_turn(&["flow", "graph"])])
+            .route(TO_REPAIR, Turn::hanging())
+            .route(&to_draw("flow"), Turn::answer("no block"))
+            .route(&to_draw("graph"), Turn::hanging());
         let (_home, fake, shared) = lab(script, 1, |_| {});
         let _ = run(&shared, &pr(1)).await;
-        let repair = calls(&fake, 3).await.remove(2);
+        let calls = calls(&fake, 4).await;
         assert!(
-            prompt_of(&repair).contains("no block"),
-            "it is the repair turn"
+            calls.iter().any(|c| prompt_of(c).contains("no block")),
+            "the repair turn runs"
         );
         let _ = stop(&shared, &pr(1));
         settled(&shared, 1).await;
         let stored = load_diagram_versions(&shared.paths, &pr(1));
         assert_eq!(states(&stored[0]), ["not drawn", "not drawn"]);
         assert_eq!(stored[0].phase, VersionPhase::Done);
-        assert!(!alive(repair.pid), "no process is left behind");
+        for call in &calls {
+            assert!(!alive(call.pid), "no process is left behind");
+        }
     }
 
     #[tokio::test]
@@ -2707,6 +2971,11 @@ mod tests {
         )
     }
 
+    /// How the plan prompt, the keyword plan prompt and the placement prompt start.
+    const PLANNING: &str = "Choose the diagrams";
+    const WORDS: &str = "Find the words that matter";
+    const PLACING: &str = "The words of this pull request were found";
+
     fn keywords_on(config: &mut clusia_core::Config) {
         config.harness.keywords_3d = true;
     }
@@ -2733,10 +3002,10 @@ mod tests {
     async fn the_keywords_entry_comes_last_and_maps_the_words_of_the_commit_in_two_turns() {
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(1),
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         let head = keyword_repo(&shared).await;
         assert!(matches!(
@@ -2781,7 +3050,11 @@ mod tests {
         assert!(!map.search_cut);
         let calls = FakeClaude::calls(fake.path());
         assert_eq!(calls.len(), 4, "plan, flow, then two keyword turns");
-        let placing = prompt_of(&calls[3]);
+        let placing = calls
+            .iter()
+            .map(prompt_of)
+            .find(|p| p.starts_with(PLACING))
+            .expect("a placement turn");
         assert!(placing.contains("src/http.rs"), "{placing}");
         assert!(placing.contains("refresh_token"), "{placing}");
         assert_eq!(shared.diagrams.live_state(&pr(1)), None);
@@ -2805,14 +3078,13 @@ mod tests {
     async fn the_agent_never_sees_the_keywords_entry_but_a_redraw_gets_the_previous_words() {
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(1),
             keyword_placement_turn(),
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(1),
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         for _ in 0..2 {
@@ -2828,17 +3100,21 @@ mod tests {
             .map(prompt_of)
             .collect();
         assert_eq!(prompts.len(), 8);
-        for at in [1, 4, 5] {
+        for prompt in prompts
+            .iter()
+            .filter(|p| p.starts_with(PLANNING) || p.contains(&to_draw("flow")))
+        {
             assert!(
-                !prompts[at].contains(KEYWORDS_TITLE),
-                "turn {at} offers the keywords entry: {}",
-                prompts[at]
+                !prompt.contains(KEYWORDS_TITLE),
+                "a turn offers the keywords entry: {prompt}"
             );
         }
+        let words: Vec<&String> = prompts.iter().filter(|p| p.starts_with(WORDS)).collect();
+        assert_eq!(words.len(), 2);
         assert!(
-            prompts[6].contains("Token refresh"),
+            words[1].contains("Token refresh"),
             "the second keyword turn carries the first map's plan: {}",
-            prompts[6]
+            words[1]
         );
     }
 
@@ -2885,14 +3161,13 @@ mod tests {
             "words": []});
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             many_use_cases_turn(json!([refresh.clone(), other]), &first_cases),
             keyword_placement_turn(),
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             many_use_cases_turn(json!([refresh, gone]), &second_cases),
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         for _ in 0..2 {
@@ -2944,10 +3219,10 @@ mod tests {
     async fn a_keyword_plan_that_stays_unreadable_fails_only_its_entry() {
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             Turn::answer("No words."),
             Turn::answer("Still no words."),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let _ = run(&shared, &pr(1)).await;
@@ -2965,11 +3240,8 @@ mod tests {
     #[tokio::test]
     async fn a_seed_on_a_line_the_change_does_not_add_is_traced_nowhere() {
         // The last turn repeats, so the repair gives the same plan.
-        let script = Script::turns(vec![
-            plan_turn(&["flow"]),
-            draw_turn("flow"),
-            keyword_plan_turn(9),
-        ]);
+        let script = Script::turns(vec![plan_turn(&["flow"]), keyword_plan_turn(9)])
+            .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let _ = run(&shared, &pr(1)).await;
@@ -2986,10 +3258,10 @@ mod tests {
         // Line 2 of `src/token.rs` is added (`fn other() {`) but does not hold `refresh_token`.
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(2),
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let _ = run(&shared, &pr(1)).await;
@@ -3029,10 +3301,10 @@ mod tests {
         );
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             two_families,
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, _fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let _ = run(&shared, &pr(1)).await;
@@ -3086,10 +3358,10 @@ mod tests {
     async fn a_checkout_that_moved_fails_the_entry_before_the_search() {
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(1),
             keyword_placement_turn(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let root = shared.paths.worktree_for(&pr(1));
@@ -3108,14 +3380,19 @@ mod tests {
     async fn stopping_during_the_placement_turn_leaves_the_entry_not_drawn_and_no_process() {
         let script = Script::turns(vec![
             plan_turn(&["flow"]),
-            draw_turn("flow"),
             keyword_plan_turn(1),
             Turn::hanging(),
-        ]);
+        ])
+        .route(&to_draw("flow"), draw_turn("flow"));
         let (_home, fake, shared) = lab(script, 1, keywords_on);
         keyword_repo(&shared).await;
         let _ = run(&shared, &pr(1)).await;
-        let pid = calls(&fake, 4).await[3].pid;
+        let pid = calls(&fake, 4)
+            .await
+            .iter()
+            .find(|c| prompt_of(c).starts_with(PLACING))
+            .expect("the placement turn")
+            .pid;
         assert_eq!(
             shared.diagrams.live_state(&pr(1)),
             Some(DiagramsState::Drawing {
