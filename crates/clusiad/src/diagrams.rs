@@ -2274,7 +2274,8 @@ mod tests {
 
     #[tokio::test]
     async fn opening_without_a_summary_starts_at_once_and_only_when_it_is_on() {
-        let script = Script::turns(vec![plan_turn(&["flow"]), draw_turn("flow")]);
+        // The plan turn is slow, so the run is still going when the review opens again.
+        let script = Script::turns(vec![plan_turn(&["flow"]).delay_ms(300), draw_turn("flow")]);
         let (_home, fake, shared) = lab(script, 1, |_| {});
         assert!(
             !on_open(&shared, &pr(1), "h", false).await,
