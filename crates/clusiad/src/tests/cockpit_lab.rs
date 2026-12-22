@@ -669,6 +669,30 @@ async fn fresh_adds_at_most_three_more_keeps_the_old_and_a_taken_slug_gets_a_num
 }
 
 #[tokio::test]
+async fn more_also_adds_at_most_three() {
+    let mut lab = cockpit_lab(vec![
+        scenario_answer(&["One"]),
+        scenario_answer(&["Two", "Three", "Four", "Five"]),
+    ]);
+    write_scenarios(&lab.shared, &pr(7), ScenarioAsk::Fresh).await;
+    told_cockpit(&mut lab, "first", |v| {
+        v.activity.is_none() && !v.scenarios.is_empty()
+    })
+    .await;
+    write_scenarios(&lab.shared, &pr(7), ScenarioAsk::More).await;
+    let more = told_cockpit(&mut lab, "more", |v| {
+        v.activity.is_none() && v.scenarios.len() > 1
+    })
+    .await;
+    let slugs: Vec<&str> = more.scenarios.iter().map(|s| s.slug.as_str()).collect();
+    assert_eq!(
+        slugs,
+        ["four", "one", "three", "two"],
+        "the fifth block is dropped"
+    );
+}
+
+#[tokio::test]
 async fn a_new_scenario_never_inherits_the_approval_or_results_of_a_removed_one() {
     let mut lab = cockpit_lab(vec![scenario_answer(&[TWO]), scenario_answer(&[TWO])]);
     let slug = write_by_turn(&mut lab, TWO).await;

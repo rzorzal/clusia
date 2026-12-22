@@ -2070,10 +2070,9 @@ pub fn scenario_prompt(ctx: &ScenarioPromptContext) -> String {
         ScenarioAsk::Fresh => format!(
             "Write end-to-end scenarios for this pull request: at most {SCENARIOS_FIRST} scenarios that exercise what the change does, each with fake default values for its inputs and the script that runs it. Do not run anything yourself; read the code and answer.\n"
         ),
-        ScenarioAsk::More => {
-            "Write more scenarios unlike the ones listed below. Do not run anything yourself.\n"
-                .to_string()
-        }
+        ScenarioAsk::More => format!(
+            "Write more scenarios unlike the ones listed below: at most {SCENARIOS_FIRST}, each with fake default values for its inputs and the script that runs it. Do not run anything yourself.\n"
+        ),
         ScenarioAsk::Values { scenario } => format!(
             "Write new fake default values for the scenario {}: give the same inputs with new defaults, in one block. Do not run anything yourself.\n",
             flat(scenario)

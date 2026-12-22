@@ -319,8 +319,9 @@ fn apply_scenarios(
     let existing = taken.iter().filter(|s| valid_scenario_slug(s)).count();
     let room = SCENARIOS_MAX.saturating_sub(existing);
     let limit = match ask {
-        ScenarioAsk::Fresh => SCENARIOS_FIRST.min(room),
-        ScenarioAsk::More => room,
+        // Each script is written out in full, so a turn that asks for many is minutes of output;
+        // another ask writes the next few.
+        ScenarioAsk::Fresh | ScenarioAsk::More => SCENARIOS_FIRST.min(room),
         _ => 1.min(room),
     };
     let mut written = Vec::new();
