@@ -338,6 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn faster_generation_round_trips_and_an_old_file_without_it_gets_it_on() {
+        let (_d, p) = paths();
+        fs::create_dir_all(p.config_file().parent().unwrap()).unwrap();
+        fs::write(p.config_file(), "[harness]\nstory = false\n").unwrap();
+        let Loaded::Read(old) = load_config(&p).unwrap() else {
+            panic!("the old file is read");
+        };
+        assert!(old.harness.fast_generation && !old.harness.story);
+        let c = set_value(&old, "harness.fast_generation", "false").unwrap();
+        save_config(&p, &c).unwrap();
+        let text = fs::read_to_string(p.config_file()).unwrap();
+        assert!(text.contains("fast_generation = false"), "{text}");
+        assert_eq!(load_config(&p).unwrap(), Loaded::Read(c));
+    }
+
+    #[test]
     fn the_diagrams_setting_round_trips_and_is_read_and_set_by_name() {
         let (_d, p) = paths();
         let c = Config::default();
@@ -924,6 +940,9 @@ mod tests {
         assert_eq!(c.diff.calls_depth, 5);
         let c = set_value(&c, "harness.story", "false").unwrap();
         assert!(!c.harness.story);
+        assert_eq!(get_value(&c, "harness.fast_generation").unwrap(), "true");
+        let c = set_value(&c, "harness.fast_generation", "false").unwrap();
+        assert!(!c.harness.fast_generation);
         assert!(set_value(&c, "diff.calls_depth", "6").is_err());
         assert!(set_value(&c, "diff.calls_depth", "0").is_err());
         let c = set_value(&c, "appearance.diff_view", "story").unwrap();

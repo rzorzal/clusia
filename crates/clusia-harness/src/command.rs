@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use clusia_core::config::strip_reserved_flags;
+use clusia_core::config::{Effort, strip_reserved_flags};
 
 /// Appended to Claude Code's own system prompt on every turn.
 pub const ROLE_PROMPT: &str = "\
@@ -112,6 +112,9 @@ pub struct TurnSpec {
     pub use_cli_permissions: bool,
     /// The user's extra arguments, already split into words.
     pub extra_args: Vec<String>,
+    /// The `--effort` of the turn; `None` keeps Claude Code's default. An `--effort` or a
+    /// `--model` in the extra arguments wins: the user chose for every turn.
+    pub effort: Option<Effort>,
     /// The environment to start from, usually the daemon's.
     pub base_env: Vec<(OsString, OsString)>,
     /// Where `claude` sends what it is not allowed to do. Without it, such a request is refused.
@@ -172,7 +175,13 @@ impl ClaudeCode {
         if !spec.use_cli_permissions {
             cmd.args(["--setting-sources", ""]);
         }
-        cmd.args(strip_reserved_flags(&spec.extra_args));
+        let extra = strip_reserved_flags(&spec.extra_args);
+        if let Some(effort) = spec.effort
+            && !extra.iter().any(|arg| chooses_the_effort(arg))
+        {
+            cmd.args(["--effort", effort.flag_value()]);
+        }
+        cmd.args(extra);
 
         cmd.current_dir(&spec.cwd);
         set_env(&mut cmd, &spec.base_env);
@@ -182,6 +191,13 @@ impl ClaudeCode {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd
     }
+}
+
+/// Whether `arg` is a flag of the user's that settles the effort: `--effort` itself, or
+/// `--model`, whose model may not take the level Clúsia would pick.
+fn chooses_the_effort(arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    name == "--effort" || name == "--model"
 }
 
 /// Gives `cmd` exactly `base_env` as its environment, minus what an agent must not inherit.
@@ -216,6 +232,7 @@ mod tests {
             session: SessionArg::New("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into()),
             use_cli_permissions: true,
             extra_args: Vec::new(),
+            effort: None,
             base_env: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("HOME".into(), "/tmp/maria".into()),
@@ -434,6 +451,42 @@ mod tests {
         assert_eq!(args.iter().filter(|a| *a == "--tools").count(), 1);
         assert_ne!(values_of(&args, "--tools"), ["default"]);
         assert_eq!(args[args.len() - 2..], ["--model", "sonnet"]);
+    }
+
+    #[test]
+    fn a_turn_with_an_effort_asks_for_it_before_the_extra_arguments() {
+        let mut s = spec();
+        s.effort = Some(Effort::Low);
+        s.extra_args = vec!["--add-dir".into(), "/tmp/shared".into()];
+        let args = argv(&ClaudeCode::command(&s));
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--effort", "low", "--add-dir", "/tmp/shared"]
+        );
+        assert_eq!(args.iter().filter(|a| *a == "--effort").count(), 1);
+    }
+
+    #[test]
+    fn a_turn_without_an_effort_has_no_effort_flag() {
+        let args = argv(&ClaudeCode::command(&spec()));
+        assert!(!args.iter().any(|a| a.starts_with("--effort")));
+    }
+
+    #[test]
+    fn the_users_effort_or_model_wins_over_the_turns() {
+        for extra in [
+            vec!["--effort", "high"],
+            vec!["--effort=max"],
+            vec!["--model", "sonnet"],
+            vec!["--model=opus", "--add-dir", "/tmp/shared"],
+        ] {
+            let mut s = spec();
+            s.effort = Some(Effort::Low);
+            s.extra_args = extra.iter().map(|a| a.to_string()).collect();
+            let args = argv(&ClaudeCode::command(&s));
+            assert!(!args.contains(&"low".to_string()), "{extra:?}");
+            assert_eq!(args[args.len() - extra.len()..], extra[..], "{extra:?}");
+        }
     }
 
     #[test]

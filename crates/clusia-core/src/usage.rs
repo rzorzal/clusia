@@ -38,6 +38,27 @@ impl TurnOrigin {
         *self == TurnOrigin::Chat
     }
 
+    /// Whether this turn writes a batch of material from the review (diagrams, scenarios, a
+    /// benchmark, the test recipe, function cases), the turns Faster generation runs at low
+    /// effort. A turn that answers the reviewer or judges the change keeps the agent's default.
+    pub fn is_bulk_generation(self) -> bool {
+        match self {
+            TurnOrigin::Diagrams
+            | TurnOrigin::Scenarios
+            | TurnOrigin::Bench
+            | TurnOrigin::Recipe
+            | TurnOrigin::Cases => true,
+            TurnOrigin::Chat
+            | TurnOrigin::Security
+            | TurnOrigin::Audit
+            | TurnOrigin::Revalidation
+            | TurnOrigin::Story
+            | TurnOrigin::Copilot
+            | TurnOrigin::System
+            | TurnOrigin::Load => false,
+        }
+    }
+
     /// What a list of turns calls the work this turn did.
     pub fn label(self) -> &'static str {
         match self {

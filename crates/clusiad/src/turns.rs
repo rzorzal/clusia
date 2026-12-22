@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clusia_core::PrRef;
-use clusia_core::config::{Harness, HarnessKind};
+use clusia_core::config::{Effort, Harness, HarnessKind};
 use clusia_core::usage::TurnUsage;
 use clusia_harness::{
     Agent, AgentEvent, BridgeSpec, ClaudeCode, ParseState, SessionArg, TurnSpec, parse_line,
@@ -406,6 +406,7 @@ pub(crate) async fn run(shared: &Arc<Shared>, run: TurnRun, sink: &mut dyn TurnS
         shared.sessions.register_check(&pr, turn, origin);
     }
     let harness = harness_for(shared, &pr).await;
+    let effort = harness.effort_for(origin);
     let mut metered = Metered {
         inner: sink,
         started: false,
@@ -419,6 +420,7 @@ pub(crate) async fn run(shared: &Arc<Shared>, run: TurnRun, sink: &mut dyn TurnS
         prompt,
         fresh_prompt,
         session,
+        effort,
         limit,
         &stop,
         &mut metered,
@@ -445,10 +447,12 @@ async fn execute(
     prompt: String,
     fresh_prompt: Option<String>,
     session: SessionSource,
+    effort: Option<Effort>,
     limit: Option<Duration>,
     stop: &Arc<Stop>,
     sink: &mut dyn TurnSink,
 ) -> TurnEnd {
+    // Codex and a custom command run as they are: neither is given an effort.
     if harness.kind == HarnessKind::Custom {
         return execute_custom(
             shared,
@@ -530,6 +534,7 @@ async fn execute(
         session,
         use_cli_permissions: harness.use_cli_permissions,
         extra_args,
+        effort,
         base_env,
         bridge: Some(BridgeSpec {
             program: bridge_program,

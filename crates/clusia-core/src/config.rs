@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::checks::{AuditArea, BUILTIN_AREA_IDS, default_areas, validate_area};
 use crate::revalidation::{QUIET_DEFAULT_SECS, QUIET_RANGE};
 use crate::tests::RunnerChoice;
+use crate::usage::TurnOrigin;
 
 pub const MIN_POLL_SECS: u64 = 15;
 pub const MAX_POLL_SECS: u64 = 3600;
@@ -678,6 +679,9 @@ pub struct Harness {
     pub revalidate_quiet_secs: u32,
     /// Write the Diff's Story with the agent when the Story view opens.
     pub story: bool,
+    /// Run the turns that write a batch of material (diagrams, scenarios, benchmarks, the test
+    /// recipe and the function cases) at low effort: faster and cheaper, with shorter answers.
+    pub fast_generation: bool,
 }
 
 impl Harness {
@@ -688,6 +692,12 @@ impl Harness {
     /// `extra_args` split into words; an unbalanced quote is an error.
     pub fn extra_args_list(&self) -> Result<Vec<String>, String> {
         split_args(&self.extra_args)
+    }
+
+    /// The effort a turn of `origin` asks the agent for; `None` keeps the agent's own default.
+    /// The only place that decides which turns Faster generation reaches.
+    pub fn effort_for(&self, origin: TurnOrigin) -> Option<Effort> {
+        (self.fast_generation && origin.is_bulk_generation()).then_some(Effort::Low)
     }
 
     /// What the pages call this harness: a custom command's own name, else the file name of its
@@ -730,6 +740,22 @@ impl Default for Harness {
             revalidate: true,
             revalidate_quiet_secs: QUIET_DEFAULT_SECS,
             story: true,
+            fast_generation: true,
+        }
+    }
+}
+
+/// An effort level Clúsia asks Claude Code for (`--effort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+}
+
+impl Effort {
+    /// The value of `--effort`.
+    pub fn flag_value(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
         }
     }
 }
@@ -2276,6 +2302,52 @@ mod tests {
         let off: Config = serde_json::from_str(r#"{"harness":{"story":false}}"#).unwrap();
         assert!(!off.harness.story);
         assert_eq!(off.validate(), Ok(()));
+    }
+
+    #[test]
+    fn faster_generation_is_on_by_default_and_a_config_without_the_key_gets_that() {
+        assert!(Config::default().harness.fast_generation);
+        let old: Config = serde_json::from_str(r#"{"harness":{"story":false}}"#).unwrap();
+        assert!(old.harness.fast_generation);
+        let off: Config = serde_json::from_str(r#"{"harness":{"fast_generation":false}}"#).unwrap();
+        assert!(!off.harness.fast_generation);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(back, off);
+    }
+
+    #[test]
+    fn only_the_turns_that_write_a_batch_run_at_low_effort() {
+        use crate::usage::TurnOrigin as O;
+        let all = [
+            O::Chat,
+            O::Security,
+            O::Audit,
+            O::Revalidation,
+            O::Diagrams,
+            O::Story,
+            O::Recipe,
+            O::Cases,
+            O::Scenarios,
+            O::Bench,
+            O::Copilot,
+            O::System,
+            O::Load,
+        ];
+        let on = Harness::default();
+        let low: Vec<O> = all
+            .into_iter()
+            .filter(|o| on.effort_for(*o) == Some(Effort::Low))
+            .collect();
+        assert_eq!(
+            low,
+            [O::Diagrams, O::Recipe, O::Cases, O::Scenarios, O::Bench]
+        );
+        let off = Harness {
+            fast_generation: false,
+            ..Harness::default()
+        };
+        assert!(all.into_iter().all(|o| off.effort_for(o).is_none()));
+        assert_eq!(Effort::Low.flag_value(), "low");
     }
 
     #[test]

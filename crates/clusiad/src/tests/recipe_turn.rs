@@ -564,6 +564,97 @@ mod tests {
         assert!(seen[0].starts_with("Read "), "{seen:?}");
     }
 
+    /// The command line of one turn of `origin`, run on review #1 of `shared`.
+    async fn argv_of(
+        shared: &Arc<Shared>,
+        fake: &tempfile::TempDir,
+        origin: TurnOrigin,
+        nth: usize,
+    ) -> Vec<String> {
+        let mut sink = RecipeSink {
+            shared: shared.clone(),
+            pr: pr(1),
+            turn: shared.sessions.next_turn(shared, &pr(1)).await,
+            streamed: String::new(),
+            answer: None,
+            saw_final: false,
+            failed: false,
+            message: None,
+            activity: &mut |_| {},
+        };
+        let run = TurnRun {
+            pr: pr(1),
+            turn: sink.turn,
+            prompt: "Write it.".into(),
+            fresh_prompt: None,
+            session: SessionSource::Fork,
+            origin,
+            places: checks::places(shared),
+            limit: None,
+            stop: Stop::new(),
+        };
+        assert_eq!(turns::run(shared, run, &mut sink).await, TurnEnd::Done);
+        calls(fake, nth + 1).await.remove(nth).argv
+    }
+
+    const ALL_ORIGINS: [TurnOrigin; 13] = [
+        TurnOrigin::Chat,
+        TurnOrigin::Security,
+        TurnOrigin::Audit,
+        TurnOrigin::Revalidation,
+        TurnOrigin::Diagrams,
+        TurnOrigin::Story,
+        TurnOrigin::Recipe,
+        TurnOrigin::Cases,
+        TurnOrigin::Scenarios,
+        TurnOrigin::Bench,
+        TurnOrigin::Copilot,
+        TurnOrigin::System,
+        TurnOrigin::Load,
+    ];
+
+    fn effort_of(args: &[String]) -> Vec<String> {
+        args.iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--effort")
+            .map(|(at, _)| args[at + 1].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn faster_generation_runs_only_the_batch_turns_at_low_effort() {
+        let (_home, fake, shared) = lab(Script::one(Turn::answer("x")), 1, |_| {});
+        for (nth, origin) in ALL_ORIGINS.into_iter().enumerate() {
+            let args = argv_of(&shared, &fake, origin, nth).await;
+            let want: &[&str] = if origin.is_bulk_generation() {
+                &["low"]
+            } else {
+                &[]
+            };
+            assert_eq!(effort_of(&args), want, "{origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_faster_generation_off_no_turn_names_an_effort() {
+        let (_home, fake, shared) = lab(Script::one(Turn::answer("x")), 1, |config| {
+            config.harness.fast_generation = false;
+        });
+        for (nth, origin) in ALL_ORIGINS.into_iter().enumerate() {
+            let args = argv_of(&shared, &fake, origin, nth).await;
+            assert!(effort_of(&args).is_empty(), "{origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_effort_in_the_extra_arguments_is_the_only_one() {
+        let (_home, fake, shared) = lab(Script::one(Turn::answer("x")), 1, |config| {
+            config.harness.extra_args = "--effort high".into();
+        });
+        let args = argv_of(&shared, &fake, TurnOrigin::Recipe, 0).await;
+        assert_eq!(effort_of(&args), ["high"]);
+    }
+
     #[tokio::test]
     async fn the_turn_ids_of_one_review_never_repeat() {
         let (_home, fake, shared) = lab(
