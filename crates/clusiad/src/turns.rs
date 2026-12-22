@@ -69,7 +69,8 @@ impl Stop {
     pub(crate) fn fire(&self, why: Why) {
         *self.why.lock().unwrap_or_else(|p| p.into_inner()) = why;
         self.fired.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
+        // Every turn that shares this stop hears it, not only the first one waiting.
+        self.notify.notify_waiters();
     }
 
     pub(crate) fn why(&self) -> Why {
@@ -81,9 +82,17 @@ impl Stop {
         self.fired.load(Ordering::SeqCst)
     }
 
-    /// Resolves once the turn is asked to stop; a stop asked before is not lost.
+    /// Resolves once the turn is asked to stop; a stop asked before resolves at once, so it is
+    /// never lost, however many turns wait on it.
     pub(crate) async fn notified(&self) {
-        self.notify.notified().await;
+        let notified = self.notify.notified();
+        // Taken before `fired` is read: a stop that comes after the read wakes this one.
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.fired() {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -802,4 +811,34 @@ fn ended(agent: Agent, sink: &mut dyn TurnSink, status: Option<ExitStatus>, stde
         (None, None) => {}
     }
     sink.error(kind, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_wakes_every_turn_that_waits_on_it_and_any_that_comes_later() {
+        let stop = Stop::new();
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                tokio::spawn(async move { stop.notified().await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        stop.fire(Why::User);
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("every waiter hears the stop")
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), stop.notified())
+            .await
+            .expect("a stop asked before is not lost");
+        tokio::time::timeout(Duration::from_secs(5), stop.notified())
+            .await
+            .expect("nor for a second late waiter");
+    }
 }

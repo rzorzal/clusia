@@ -60,12 +60,52 @@ fn one_drawing_block() -> String {
     }))
 }
 
+/// What only the draw prompt of `key` holds: the diagrams of a plan are drawn at once, so their
+/// turns are picked by it, not by the order they start in.
+fn to_draw(key: &str) -> String {
+    format!("The diagram to draw (data): {{\"key\":\"{key}\"")
+}
+
+/// The plan, then `flow` and `graph` drawn; any other turn gets the plan's answer.
 fn plan_and_drawings() -> Script {
-    Script::turns(vec![
-        plan(),
-        drawing("flow", "flow"),
-        drawing("graph", "graph"),
-    ])
+    Script::turns(vec![plan()])
+        .route(&to_draw("flow"), drawing("flow", "flow"))
+        .route(&to_draw("graph"), drawing("graph", "graph"))
+}
+
+/// The states of the diagrams among `events`.
+fn diagrams_states(events: &[Event]) -> Vec<&DiagramsState> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::DiagramsChanged { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The diagrams are drawn at once, so they end in any order: between `Planning` and `Idle`
+/// every state is a drawing of `total` whose count of entries over only grows and never reaches
+/// `total` (nothing is told as drawn once all are over).
+fn assert_progress(states: &[&DiagramsState], total: u32) {
+    assert_eq!(
+        states.first(),
+        Some(&&DiagramsState::Planning),
+        "{states:?}"
+    );
+    assert_eq!(states.last(), Some(&&DiagramsState::Idle), "{states:?}");
+    let mut last = 0;
+    for state in &states[1..states.len() - 1] {
+        let DiagramsState::Drawing {
+            done, total: of, ..
+        } = state
+        else {
+            panic!("{states:?}");
+        };
+        assert_eq!(*of, total, "{states:?}");
+        assert!(last <= *done && *done < total, "{states:?}");
+        last = *done;
+    }
 }
 
 fn idle(e: &Event) -> bool {
@@ -137,28 +177,19 @@ async fn the_plan_and_each_drawing_arrive_as_they_settle() {
     );
     let events = until(&mut watcher, idle).await;
 
-    let states: Vec<&DiagramsState> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::DiagramsChanged { state, .. } => Some(state),
-            _ => None,
-        })
-        .collect();
-    let drawing = |done, key: &str| DiagramsState::Drawing {
-        done,
-        total: 2,
-        key: key.into(),
-        step: None,
-    };
+    let states = diagrams_states(&events);
+    assert_progress(&states, 2);
     assert_eq!(
-        states,
-        [
-            &DiagramsState::Planning,
-            &drawing(0, "flow"),
-            &drawing(1, "graph"),
-            &DiagramsState::Idle
-        ]
+        states[1],
+        &DiagramsState::Drawing {
+            done: 0,
+            total: 2,
+            key: "flow".into(),
+            step: None,
+        },
+        "the first of the plan is named while every drawing runs"
     );
+    assert_eq!(states.len(), 4, "{states:?}");
     let planned = events
         .iter()
         .find_map(|e| match e {
@@ -190,14 +221,18 @@ async fn the_plan_and_each_drawing_arrive_as_they_settle() {
             _ => None,
         })
         .collect();
+    for key in ["flow", "graph"] {
+        let of_key: Vec<&str> = entry_states
+            .iter()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, state)| *state)
+            .collect();
+        assert_eq!(of_key, ["drawing", "ready"], "{key}");
+    }
     assert_eq!(
-        entry_states,
-        [
-            ("flow", "drawing"),
-            ("flow", "ready"),
-            ("graph", "drawing"),
-            ("graph", "ready")
-        ]
+        &entry_states[..2],
+        [("flow", "drawing"), ("graph", "drawing")],
+        "both start before either ends"
     );
 
     let (versions, latest, state) = diagrams_of(&mut c).await;
@@ -916,13 +951,9 @@ async fn the_keywords_entry_is_drawn_last_from_the_commit_and_never_reaches_the_
             "regions": [{"path": "feature.txt", "use_case": "feature", "at": [0.2, 0.8, 0.5]}]
         }))],
     );
-    let script = Script::turns(vec![
-        plan(),
-        drawing("flow", "flow"),
-        drawing("graph", "graph"),
-        keyword_plan,
-        placement,
-    ]);
+    let script = Script::turns(vec![plan(), keyword_plan, placement])
+        .route(&to_draw("flow"), drawing("flow", "flow"))
+        .route(&to_draw("graph"), drawing("graph", "graph"));
     let w = world().await;
     set_config(&w, "harness.keywords_3d", "true").await;
     let _dir = use_fake(&w, script).await;
@@ -933,29 +964,27 @@ async fn the_keywords_entry_is_drawn_last_from_the_commit_and_never_reaches_the_
         .await
         .unwrap();
     let events = until(&mut watcher, idle).await;
-    let drawing = |done, key: &str, step: Option<&str>| DiagramsState::Drawing {
-        done,
-        total: 3,
-        key: key.into(),
-        step: step.map(str::to_string),
-    };
-    let states: Vec<&DiagramsState> = events
+    let states = diagrams_states(&events);
+    assert_progress(&states, 3);
+    let steps: Vec<&str> = states
         .iter()
-        .filter_map(|e| match e {
-            Event::DiagramsChanged { state, .. } => Some(state),
+        .filter_map(|s| match s {
+            DiagramsState::Drawing {
+                key,
+                step: Some(step),
+                ..
+            } => {
+                assert_eq!(key, "keywords", "a step is told with its entry");
+                Some(step.as_str())
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
-        states,
+        steps,
         [
-            &DiagramsState::Planning,
-            &drawing(0, "flow", None),
-            &drawing(1, "graph", None),
-            &drawing(2, "keywords", None),
-            &drawing(2, "keywords", Some("Finding where the words live…")),
-            &drawing(2, "keywords", Some("Placing files on the axes…")),
-            &DiagramsState::Idle,
+            "Finding where the words live…",
+            "Placing files on the axes…"
         ]
     );
     let (_, latest, _) = diagrams_of(&mut c).await;

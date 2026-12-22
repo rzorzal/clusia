@@ -1243,19 +1243,14 @@ mod review_flow {
 
     #[test]
     fn diagrams_list_the_keyword_map_and_json_holds_it() {
+        // The flow and the keyword map are drawn at once; the words come late, so the flow is
+        // over by the time the map is placed.
         let w = AgentWorld::new(Script::turns(vec![
             Turn::answer_blocks(
                 "One diagram.",
                 &[diagram_plan_block(json!([
                     {"key": "flow", "kind": "flow", "title": "Token refresh", "purpose": "The path"}
                 ]))],
-            ),
-            Turn::answer_blocks(
-                "Drawn.",
-                &[diagram_block(json!({
-                    "key": "flow", "kind": "flow", "title": "Token refresh", "caption": "c",
-                    "nodes": [{"id": "a", "label": "refresh()", "shape": "box"}]
-                }))],
             ),
             Turn::answer_blocks(
                 "The words.",
@@ -1271,14 +1266,25 @@ mod review_flow {
                         "words": ["two", "three"]}],
                     "use_cases": [{"id": "feature", "name": "The feature"}]
                 }))],
-            ),
+            )
+            .delay_ms(300),
             Turn::answer_blocks(
                 "Placed.",
                 &[keyword_placement_block(json!({
                     "regions": [{"path": "feature.txt", "use_case": "feature", "at": [0.5, 0.5, 0.5]}]
                 }))],
             ),
-        ]));
+        ])
+        .route(
+            &to_draw("flow"),
+            Turn::answer_blocks(
+                "Drawn.",
+                &[diagram_block(json!({
+                    "key": "flow", "kind": "flow", "title": "Token refresh", "caption": "c",
+                    "nodes": [{"id": "a", "label": "refresh()", "shape": "box"}]
+                }))],
+            ),
+        ));
         let on = w.run(&["config", "set", "harness.keywords_3d", "true"]);
         assert!(on.status.success(), "{}", stderr(&on));
         let o = w.run(&["diagrams", "acme/widgets#7", "--draw"]);
@@ -1308,17 +1314,29 @@ mod review_flow {
         );
     }
 
+    /// What only the draw prompt of `key` holds: the diagrams of a plan are drawn at once, so
+    /// their turns are picked by it, not by the order they start in.
+    fn to_draw(key: &str) -> String {
+        format!("The diagram to draw (data): {{\"key\":\"{key}\"")
+    }
+
     /// A plan of two diagrams, the first with a control character in its title, then a good
-    /// drawing of the first and two answers that are no drawing for the second.
+    /// drawing of the first and two answers that are no drawing for the second. The second's
+    /// answers come late, so the first is over while the second is still drawn.
     fn diagrams_script() -> Script {
-        Script::turns(vec![
-            Turn::answer_blocks(
-                "Two diagrams.",
-                &[diagram_plan_block(json!([
-                    {"key": "flow", "kind": "flow", "title": "Token\u{1b}[2K refresh", "purpose": "The path"},
-                    {"key": "graph", "kind": "graph", "title": "Modules", "purpose": "Who calls whom"}
-                ]))],
-            ),
+        Script::turns(vec![Turn::answer_blocks(
+            "Two diagrams.",
+            &[diagram_plan_block(json!([
+                {"key": "flow", "kind": "flow", "title": "Token\u{1b}[2K refresh", "purpose": "The path"},
+                {"key": "graph", "kind": "graph", "title": "Modules", "purpose": "Who calls whom"}
+            ]))],
+        )])
+        .route(
+            "Your previous answer was not accepted",
+            Turn::answer("Still no block.").delay_ms(200),
+        )
+        .route(
+            &to_draw("flow"),
             Turn::answer_blocks(
                 "Drawn.",
                 &[diagram_block(json!({
@@ -1326,9 +1344,8 @@ mod review_flow {
                     "nodes": [{"id": "a", "label": "refresh()", "shape": "box"}]
                 }))],
             ),
-            Turn::answer("No block."),
-            Turn::answer("Still no block."),
-        ])
+        )
+        .route(&to_draw("graph"), Turn::answer("No block.").delay_ms(200))
     }
 
     #[test]
