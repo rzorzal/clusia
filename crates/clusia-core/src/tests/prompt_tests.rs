@@ -41,7 +41,6 @@ fn ctx(runner: RunnerKind) -> RecipePromptContext {
         forked: true,
         env: env(runner),
         current: None,
-        cases: false,
         functions: Vec::new(),
         system_failure: None,
     }
@@ -216,15 +215,6 @@ fn a_note_of_the_probe_is_one_line() {
     let mut context = ctx(RunnerKind::Container);
     context.env.note = Some("Docker is slow\nto answer".into());
     assert!(recipe_prompt(&context).contains("\n- Note: Docker is slow to answer\n"));
-}
-
-#[test]
-fn function_cases_do_not_change_the_recipe_part() {
-    let with = recipe_prompt(&RecipePromptContext {
-        cases: true,
-        ..ctx(RunnerKind::Container)
-    });
-    assert!(with.contains("one fenced `clusia-recipe` block"));
 }
 
 #[test]

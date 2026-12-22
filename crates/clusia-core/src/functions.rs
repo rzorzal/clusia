@@ -425,6 +425,21 @@ pub struct CasePromptContext {
     pub command: Option<String>,
 }
 
+/// What the prompt of the turn that writes the cases of every changed function is built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCasesPromptContext {
+    pub pr_title: String,
+    pub files: Vec<String>,
+    /// Whether the turn continues the review's session; set by the turn.
+    pub forked: bool,
+    /// The changed functions to write cases for.
+    pub functions: Vec<FunctionBrief>,
+}
+
+/// How the prompt of the function cases turn starts.
+pub const FUNCTION_CASES_TASK: &str =
+    "Write test cases for the changed functions of this pull request";
+
 const DRIVER_PROTOCOL: &str = r#"Drivers: one per function, a small program Clúsia runs once for each case, from the repository root, with no network and none of the reviewer's secrets.
 - Clúsia sets these environment variables: CLUSIA_MARK (a random mark), CLUSIA_ROOT (the repository root), CLUSIA_CASE (the case id), and CLUSIA_ARG_<NAME> for each parameter, where <NAME> is the parameter's name in capitals. Every value is a string: parse `int`, `float`, `bool` and `json` values in the driver. Values reach the driver only through these variables; never write a value into the driver.
 - The driver prints its report to stdout, one line each, every line starting with the value of CLUSIA_MARK and one space: `returned <text>` (what the call returned), `state <name> <text>` (each part of the state after the call that a case may expect), `error <text>` (an exception or panic it caught), `took <ms>` (the call alone, in milliseconds), and last `done`. Write a line break inside <text> as \n.
@@ -438,16 +453,6 @@ const DRIVER_PROTOCOL: &str = r#"Drivers: one per function, a small program Clú
 
 const BLOCK_FORMAT: &str = r#"Write each function's cases as one fenced ```clusia-function block holding one JSON object: {"function": "<qualified name exactly as listed>", "file": "<path exactly as listed>", "unsupported": "<reason; only when no driver can call it>", "state_label": "<what the state is called, such as Store>", "params": [{"name": "<a-z, 0-9 and _>", "label": "<short label>", "kind": "text" or "int" or "float" or "bool" or "json"}], "driver": "<the driver's whole source>", "cases": [{"name": "<one line>", "values": {"<param name>": "<value as text>"}, "expect": {"returned": "<what the call returns, as the driver prints it>", "state": {"<state name>": "<value>"}}}]}. At most 12 params; every case gives a value for every param; leave out "expect" parts you can't tell.
 "#;
-
-/// What every driver must do, said the same way to the recipe turn and the case turns.
-pub fn driver_protocol_text() -> String {
-    DRIVER_PROTOCOL.to_string()
-}
-
-/// The shape of a `clusia-function` block.
-pub fn block_format_text() -> String {
-    BLOCK_FORMAT.to_string()
-}
 
 /// One line naming a function for a prompt: "`<qualified>` in <file>, lines <s>-<e> (<Lang>, <change>): <signature>".
 pub(crate) fn brief_line(brief: &FunctionBrief) -> String {
@@ -553,6 +558,33 @@ pub fn case_prompt(ctx: &CasePromptContext) -> String {
         "Answer with exactly one `clusia-function` block for `{}`. If no driver can call it, write the block with \"unsupported\" and no cases.\n",
         line(&ctx.function.qualified)
     ));
+    out
+}
+
+/// The prompt of the turn that writes cases and a driver for every changed function at once.
+/// It runs beside the recipe turn, which writes the commands that run the drivers.
+pub fn function_cases_prompt(ctx: &FunctionCasesPromptContext) -> String {
+    let mut out = format!(
+        "{FUNCTION_CASES_TASK}: at most {CASES_FIRST} cases with fake values for each function, the parameters they set, and one driver for each that calls the function. Another turn writes the test recipe; do not write one. Do not run anything yourself; read the code and answer.\n"
+    );
+    out.push_str(crate::checks::DATA_RULE);
+    out.push('\n');
+    out.push_str(&crate::checks::context_text(
+        &crate::checks::PromptContext {
+            pr_title: ctx.pr_title.clone(),
+            files: ctx.files.clone(),
+            forked: ctx.forked,
+        },
+    ));
+    out.push_str("Changed functions (data):\n");
+    for brief in &ctx.functions {
+        out.push_str("- ");
+        out.push_str(&brief_line(brief));
+        out.push('\n');
+    }
+    out.push_str(DRIVER_PROTOCOL);
+    out.push_str(BLOCK_FORMAT);
+    out.push_str("Answer with one `clusia-function` block for each function listed. If no driver can call one, write its block with \"unsupported\" and no cases.\n");
     out
 }
 

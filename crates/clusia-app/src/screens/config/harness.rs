@@ -26,6 +26,10 @@ use crate::ui::kit::{
 /// The warning under a custom command: Clúsia cannot sandbox what it does not own.
 pub const SANDBOX_NOTICE: &str = "Clúsia cannot sandbox a custom command. It runs with your permissions, like any program you start. Clúsia removes your GitHub token from its environment and asks you before anything the program asks to run.";
 
+/// The note under *Faster generation*: the trade, in one sentence.
+pub const FAST_GENERATION_NOTE: &str =
+    "Claude Code only: faster and cheaper, with shorter answers; chat and checks are unchanged";
+
 /// Where "How to write one" leads.
 pub const PROTOCOL_DOCS_URL: &str =
     "https://github.com/rzorzal/clusia/blob/main/docs/harness-protocol.md";
@@ -101,6 +105,9 @@ pub struct HarnessView {
     /// *Write the story when I open Story*.
     pub story: bool,
     pub story_error: Option<String>,
+    /// *Faster generation*: the turns that write diagrams, scenarios and tests run at low effort.
+    pub fast_generation: bool,
+    pub fast_generation_error: Option<String>,
     /// Seconds without a new commit before the check starts.
     pub quiet: String,
     pub quiet_error: Option<String>,
@@ -243,6 +250,7 @@ fn on_open_toggle(
         "harness.revalidate" => (!h.revalidate).to_string(),
         "harness.keywords_3d" => (!h.keywords_3d).to_string(),
         "harness.story" => (!h.story).to_string(),
+        "harness.fast_generation" => (!h.fast_generation).to_string(),
         _ => return,
     };
     set_config(&mut asks, &mut model, key, value);
@@ -344,6 +352,8 @@ pub fn view(
         keywords_3d_error: refusal("harness.keywords_3d"),
         story: h.story,
         story_error: refusal("harness.story"),
+        fast_generation: h.fast_generation,
+        fast_generation_error: refusal("harness.fast_generation"),
         quiet: h.revalidate_quiet_secs.to_string(),
         quiet_error: refusal("harness.revalidate_quiet_secs"),
         areas: h.audit_areas.clone(),
@@ -633,6 +643,27 @@ pub fn build(p: &mut ChildSpawnerCommands, fonts: &UiFonts, v: &HarnessView) {
         },
         "One more turn when the Story opens",
         v.story_error.as_deref().map(|m| ("harness.story", m)),
+    );
+    row(
+        p,
+        fonts,
+        "Faster generation",
+        |r| {
+            r.spawn((
+                checkbox(v.fast_generation),
+                OpenToggle("harness.fast_generation"),
+                observe(on_open_toggle),
+            ));
+            r.spawn(text(
+                fonts,
+                "Write diagrams, scenarios and tests at low effort",
+                Type::BODY,
+            ));
+        },
+        FAST_GENERATION_NOTE,
+        v.fast_generation_error
+            .as_deref()
+            .map(|m| ("harness.fast_generation", m)),
     );
     field_row(
         p,
@@ -1982,5 +2013,52 @@ mod tests {
         let v = view(&snap, &rejected, &ProbeState::Idle);
         assert!(!v.story);
         assert_eq!(v.story_error.as_deref(), Some("not a boolean"));
+    }
+
+    #[test]
+    fn faster_generation_is_its_own_row_that_starts_on_and_says_the_trade() {
+        assert!(clusia_core::config::Harness::default().fast_generation);
+        let mut app = harness_app();
+        assert!(crate::testing::shows(
+            &mut app,
+            "Write diagrams, scenarios and tests at low effort"
+        ));
+        assert!(crate::testing::shows(&mut app, FAST_GENERATION_NOTE));
+        let key = "harness.fast_generation";
+        let toggle = crate::testing::find::<OpenToggle>(&mut app, |t| t.0 == key);
+        crate::testing::activate(&mut app, toggle);
+        assert_eq!(
+            crate::testing::recorded(&mut app),
+            [Ask::SetConfig {
+                key: key.into(),
+                value: "false".into()
+            }]
+        );
+        crate::testing::set_config_locally(&mut app, key, "false");
+        crate::testing::settle(&mut app);
+        let toggle = crate::testing::find::<OpenToggle>(&mut app, |t| t.0 == key);
+        crate::testing::activate(&mut app, toggle);
+        assert_eq!(
+            crate::testing::recorded(&mut app),
+            [Ask::SetConfig {
+                key: key.into(),
+                value: "true".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn the_view_shows_faster_generation_and_a_refused_write_shows_why() {
+        let mut snap = crate::fixture::demo(crate::testing::NOW);
+        assert!(view(&snap, &HashMap::new(), &ProbeState::Idle).fast_generation);
+        snap.config.harness.fast_generation = false;
+        let mut rejected = HashMap::new();
+        rejected.insert(
+            "harness.fast_generation".to_string(),
+            "not a boolean".to_string(),
+        );
+        let v = view(&snap, &rejected, &ProbeState::Idle);
+        assert!(!v.fast_generation);
+        assert_eq!(v.fast_generation_error.as_deref(), Some("not a boolean"));
     }
 }
