@@ -29,6 +29,7 @@ Clúsia runs the pull request instead of only reading it: its tests, its system,
   - a recipe's `runner = "local"` picks the sandbox even when an engine is installed; the setup plan shows the runner, and the approval covers it;
   - in the local sandbox, a process that calls `setsid` leaves the run's process group, so Stop, the timeout and closing the review do not end it; it keeps the sandbox's limits;
   - a setup step that has the network uses Docker's bridge network, which can reach your local network, as Docker's networking allows;
+  - in the local sandbox, a setup step that has the network reaches the internet over IPv4 only, with no loopback address and no local socket but the resolver's: `sandbox-exec` cannot tell an IPv6 address that maps to your Mac's own IPv4 services from one on the internet, so IPv6 is refused whole. A tool that reaches IPv4 hosts through IPv6 sockets has no network there;
   - Go test names carry no package, so two packages with a test of the same name are listed once.
 
 ## Run Function tests

@@ -107,11 +107,16 @@ const NO_LAUNCH: &str = "(deny appleevent-send)\n\
 const DEV_WRITES: &str = "  (literal \"/dev/null\")\n  (literal \"/dev/dtracehelper\")\n  \
                           (literal \"/dev/tty\")\n  (regex #\"^/dev/fd/\"))\n";
 
-/// Outbound network that reaches no loopback address and no local socket but the resolver's.
-/// The `ip4`/`ip6` forms matter: `(remote ip "localhost:*")` is accepted and blocks nothing.
+/// Outbound network over IPv4 that reaches no loopback address and no local socket but the
+/// resolver's. The `ip4` form matters: `(remote ip "localhost:*")` is accepted and blocks
+/// nothing. IPv6 is denied whole: a host can only be `*` or `localhost`, `ip6 "localhost"`
+/// leaves the IPv4-mapped addresses (`::ffff:127.0.0.1` before macOS 26, `::ffff:0.0.0.0` on
+/// every version) open to the local machine's IPv4 services, and no rule tells those apart
+/// from the internet. Keep the shape: both families allowed, then each deny as its own rule.
+/// Without the `ip6` allow, or with both denies in one rule, `127.0.0.1` goes through.
 const ONLINE: &str = "(allow network-outbound\n  (remote ip4 \"*:*\")\n  (remote ip6 \"*:*\"))\n\
-                      (deny network-outbound\n  (remote ip4 \"localhost:*\")\n  \
-                      (remote ip6 \"localhost:*\"))\n\
+                      (deny network-outbound\n  (remote ip4 \"localhost:*\"))\n\
+                      (deny network-outbound\n  (remote ip6 \"*:*\"))\n\
                       (allow network-outbound\n  (remote unix-socket (path-literal \
                       \"/private/var/run/mDNSResponder\")))\n";
 
@@ -511,8 +516,9 @@ mod tests {
   (remote ip4 "*:*")
   (remote ip6 "*:*"))
 (deny network-outbound
-  (remote ip4 "localhost:*")
-  (remote ip6 "localhost:*"))
+  (remote ip4 "localhost:*"))
+(deny network-outbound
+  (remote ip6 "*:*"))
 (allow network-outbound
   (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 "##;
