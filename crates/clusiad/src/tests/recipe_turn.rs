@@ -1,9 +1,11 @@
-//! The recipe turn: one forked, read-only agent turn that answers with a recipe.
+//! The recipe turn and the function cases turn: two forked, read-only agent turns that start
+//! together, one answering with a recipe and one with the cases of the changed functions.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use clusia_core::PrRef;
+use clusia_core::functions::{FunctionCasesPromptContext, function_cases_prompt};
 use clusia_core::tests::{RecipePromptContext, recipe_prompt};
 use clusia_harness::{AgentEvent, extract_recipe_blocks};
 use clusia_protocol::{AgentErrorKind, AgentLogEntry, TurnOrigin};
@@ -24,8 +26,6 @@ pub(crate) struct RecipeAnswer {
     pub near: Vec<String>,
     /// How many blocks of its answer could not be used.
     pub unreadable: u32,
-    /// Its `clusia-function` blocks, not checked yet.
-    pub functions: Vec<serde_json::Value>,
     /// Its first `clusia-endpoints` block, not checked yet.
     pub endpoints: Option<serde_json::Value>,
 }
@@ -49,14 +49,65 @@ pub(crate) async fn run_recipe_turn_with(
     stop: Arc<Stop>,
     activity: &mut (dyn FnMut(String) + Send),
 ) -> Result<RecipeAnswer, String> {
-    let name = sessions::name_for(shared, pr).await;
-    let limit_secs = shared.config.read().await.harness.check_timeout_secs;
-    let limit = Duration::from_secs(u64::from(limit_secs));
-    let turn = shared.sessions.next_turn(shared, pr).await;
     ctx.forked = true;
     let prompt = recipe_prompt(&ctx);
     ctx.forked = false;
     let fresh_prompt = recipe_prompt(&ctx);
+    let ask = Ask {
+        prompt,
+        fresh_prompt,
+        origin: TurnOrigin::Recipe,
+        what: "recipe",
+    };
+    run_forked(shared, pr, ask, stop, activity)
+        .await
+        .map(answer_of)
+}
+
+/// Runs the function cases turn: the `clusia-function` blocks of its answer, not checked yet.
+/// `Err` is why no answer came.
+pub(crate) async fn run_function_cases_turn(
+    shared: &Arc<Shared>,
+    pr: &PrRef,
+    mut ctx: FunctionCasesPromptContext,
+    stop: Arc<Stop>,
+) -> Result<Vec<serde_json::Value>, String> {
+    ctx.forked = true;
+    let prompt = function_cases_prompt(&ctx);
+    ctx.forked = false;
+    let fresh_prompt = function_cases_prompt(&ctx);
+    let ask = Ask {
+        prompt,
+        fresh_prompt,
+        origin: TurnOrigin::Cases,
+        what: "cases",
+    };
+    let text = run_forked(shared, pr, ask, stop, &mut |_| {}).await?;
+    Ok(extract_recipe_blocks(&text).functions)
+}
+
+/// One turn forked from the review's session.
+struct Ask {
+    prompt: String,
+    /// The prompt when the review has no session to fork.
+    fresh_prompt: String,
+    origin: TurnOrigin,
+    /// What the turn writes, for its messages: "recipe", "cases".
+    what: &'static str,
+}
+
+/// Runs `ask` in one of the checks' places, within the check limit: the text of its answer.
+async fn run_forked(
+    shared: &Arc<Shared>,
+    pr: &PrRef,
+    ask: Ask,
+    stop: Arc<Stop>,
+    activity: &mut (dyn FnMut(String) + Send),
+) -> Result<String, String> {
+    let name = sessions::name_for(shared, pr).await;
+    let limit_secs = shared.config.read().await.harness.check_timeout_secs;
+    let limit = Duration::from_secs(u64::from(limit_secs));
+    let turn = shared.sessions.next_turn(shared, pr).await;
     note_log(shared, pr, turn, "waiting");
     let mut sink = RecipeSink {
         shared: shared.clone(),
@@ -72,10 +123,10 @@ pub(crate) async fn run_recipe_turn_with(
     let run = TurnRun {
         pr: pr.clone(),
         turn,
-        prompt,
-        fresh_prompt: Some(fresh_prompt),
+        prompt: ask.prompt,
+        fresh_prompt: Some(ask.fresh_prompt),
         session: SessionSource::Fork,
-        origin: TurnOrigin::Recipe,
+        origin: ask.origin,
         places: checks::places(shared),
         limit: Some(limit),
         stop,
@@ -83,18 +134,19 @@ pub(crate) async fn run_recipe_turn_with(
     match turns::run(shared, run, &mut sink).await {
         TurnEnd::Done => {
             note_log(shared, pr, turn, "done");
-            Ok(answer_of(sink.answer.unwrap_or(sink.streamed)))
+            Ok(sink.answer.unwrap_or(sink.streamed))
         }
         TurnEnd::Failed => {
             note_log(shared, pr, turn, "failed");
             Err(sink
                 .message
-                .unwrap_or_else(|| format!("{name} could not write the recipe")))
+                .unwrap_or_else(|| format!("{name} could not write the {}", ask.what)))
         }
         TurnEnd::TimedOut => {
             note_log(shared, pr, turn, "failed");
             Err(format!(
-                "The recipe turn ran past its limit of {}s and was stopped",
+                "The {} turn ran past its limit of {}s and was stopped",
+                ask.what,
                 limit.as_secs()
             ))
         }
@@ -116,7 +168,6 @@ fn answer_of(text: String) -> RecipeAnswer {
         recipe,
         near: blocks.near_tests,
         unreadable: blocks.unreadable,
-        functions: blocks.functions,
         endpoints: blocks.endpoints,
     }
 }
@@ -250,7 +301,6 @@ mod tests {
                 inputs_hash: "f00".into(),
             },
             current: None,
-            cases: false,
             functions: Vec::new(),
             system_failure: None,
         }
@@ -653,6 +703,45 @@ mod tests {
         });
         let args = argv_of(&shared, &fake, TurnOrigin::Recipe, 0).await;
         assert_eq!(effort_of(&args), ["high"]);
+    }
+
+    #[tokio::test]
+    async fn the_function_cases_turn_is_a_cases_fork_that_answers_with_its_blocks() {
+        let block = json!({"function": "TokenStore::refresh", "file": "src/store.rs"});
+        let (_home, fake, shared) = lab(
+            Script::one(Turn::answer_blocks(
+                "x",
+                &[
+                    clusia_harness::testkit::function_block(block.clone()),
+                    recipe_block(recipe_json()),
+                ],
+            )),
+            1,
+            |_| {},
+        );
+        store_session(&shared, &pr(1), "parent-session");
+        let ctx = FunctionCasesPromptContext {
+            pr_title: "Refresh tokens".into(),
+            files: vec!["src/store.rs".into()],
+            forked: false,
+            functions: Vec::new(),
+        };
+        let blocks = run_function_cases_turn(&shared, &pr(1), ctx, Stop::new())
+            .await
+            .unwrap();
+        assert_eq!(blocks, [block]);
+        let args = calls(&fake, 1).await.remove(0).argv;
+        assert!(value_after(&args, "-p").starts_with(clusia_core::functions::FUNCTION_CASES_TASK));
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(
+            args[at..at + 3],
+            ["--resume", "parent-session", "--fork-session"]
+        );
+        assert_eq!(effort_of(&args), ["low"]);
+        let (records, _) = clusia_store::read_usage(&shared.paths).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].origin, TurnOrigin::Cases);
+        assert_eq!(states(&shared, &pr(1)), ["waiting", "running", "done"]);
     }
 
     #[tokio::test]

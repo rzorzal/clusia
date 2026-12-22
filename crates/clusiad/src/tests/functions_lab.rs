@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use clusia_calls::{ChangeKind, Function, FunctionId};
 use clusia_core::functions::{
-    CASES_CHANGED, CaseInput, CaseOrigin, CaseScope, CasesAsk, FunctionChange, FunctionView,
-    FunctionsActivity, FunctionsView, Support, case_hash, function_slug, view_hash,
+    CASES_CHANGED, CaseInput, CaseOrigin, CaseScope, CasesAsk, FUNCTION_CASES_TASK, FunctionChange,
+    FunctionView, FunctionsActivity, FunctionsView, Support, case_hash, function_slug, view_hash,
 };
 use clusia_core::hunks::{FileHunks, FileStatus, Hunk};
 use clusia_core::tests::{TestScope, TestsPhase};
@@ -157,6 +157,27 @@ pub(super) fn functions_lab(turns: Vec<Turn>) -> Lab {
     lab
 }
 
+/// The `-p` prompt of every call of the fake, in the order they came.
+fn prompts(lab: &Lab) -> Vec<String> {
+    FakeClaude::calls(lab.fake.path())
+        .into_iter()
+        .map(|call| {
+            let at = call.argv.iter().position(|a| a == "-p").unwrap();
+            call.argv[at + 1].clone()
+        })
+        .collect()
+}
+
+/// The one prompt that starts with `start`.
+fn prompt_starting(lab: &Lab, start: &str) -> String {
+    let found: Vec<String> = prompts(lab)
+        .into_iter()
+        .filter(|p| p.starts_with(start))
+        .collect();
+    assert_eq!(found.len(), 1, "one prompt starts with {start:?}");
+    found.into_iter().next().unwrap()
+}
+
 fn of<'a>(view: &'a FunctionsView, slug: &str) -> &'a FunctionView {
     view.functions.iter().find(|f| f.slug == slug).expect(slug)
 }
@@ -220,11 +241,16 @@ async fn generate_writes_the_cases_of_the_listed_functions() {
     let mut lab = functions_lab(vec![generate_answer()]);
     let started = generated(&lab, 7).await;
     assert_eq!(started.phase, TestsPhase::NeedsSetup);
-    let prompt = FakeClaude::calls(lab.fake.path()).remove(0).argv;
-    let prompt = &prompt[prompt.iter().position(|a| a == "-p").unwrap() + 1];
-    assert!(prompt.contains("- `backoff_delay` in src/retry.rs, lines 1-3 (Rust, new): pub fn backoff_delay(attempt: u32) -> u64"));
-    assert!(prompt.contains("- `TokenStore::refresh` in src/store.rs, lines 8-12 (Rust, changed)"));
-    assert!(!prompt.contains("refresh_works") && !prompt.contains("api_works"));
+    let all = prompts(&lab);
+    assert_eq!(all.len(), 2, "the recipe turn and the function cases turn");
+    let cases = prompt_starting(&lab, FUNCTION_CASES_TASK);
+    assert!(cases.contains("- `backoff_delay` in src/retry.rs, lines 1-3 (Rust, new): pub fn backoff_delay(attempt: u32) -> u64"));
+    assert!(cases.contains("- `TokenStore::refresh` in src/store.rs, lines 8-12 (Rust, changed)"));
+    assert!(!cases.contains("refresh_works") && !cases.contains("api_works"));
+    assert!(!cases.contains("clusia-recipe"));
+    let recipe = prompt_starting(&lab, "Write the test recipe");
+    assert!(recipe.contains("Changed functions are written in: Rust."));
+    assert!(!recipe.contains("backoff_delay") && !recipe.contains("CLUSIA_MARK"));
 
     let view = told(&mut lab, "the view after generate", |v| {
         v.activity.is_none() && v.functions.len() == 2 && !v.functions[1].cases.is_empty()
@@ -289,6 +315,94 @@ async fn generate_writes_the_cases_of_the_listed_functions() {
         .collect();
     made.sort();
     assert_eq!(made, [refresh()], "the unmatched block wrote nothing");
+}
+
+/// Puts a fake `claude` playing `turns`, with the function cases turn playing `cases`, in
+/// place of the lab's own.
+async fn play(lab: &Lab, turns: Vec<Turn>, cases: Turn) -> tempfile::TempDir {
+    let fake = tempfile::tempdir().unwrap();
+    let script = clusia_harness::testkit::Script::turns(turns).route(FUNCTION_CASES_TASK, cases);
+    let program = FakeClaude::install(fake.path(), script);
+    lab.shared.config.write().await.harness.program = Some(program.display().to_string());
+    fake
+}
+
+#[tokio::test]
+async fn the_recipe_and_the_function_cases_turns_run_at_the_same_time() {
+    let lab = functions_lab(vec![generate_answer()]);
+    let fake = play(&lab, vec![Turn::hanging()], Turn::hanging()).await;
+    // Each hanging turn is stopped at its limit; one after the other, the second would start
+    // only then, after the wait below gave up.
+    lab.shared.config.write().await.harness.check_timeout_secs = 6;
+    assert!(matches!(
+        generate(&lab.shared, &pr(7)).await,
+        Outcome::Ok(Reply::Ack)
+    ));
+    let dir = fake.path().to_path_buf();
+    let calls = tokio::task::spawn_blocking(move || {
+        FakeClaude::wait_for_calls(&dir, 2, std::time::Duration::from_secs(4))
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.len(), 2, "both turns run while neither has answered");
+    for call in &calls {
+        let parent = call.argv.iter().position(|a| a == "--resume");
+        let fork = call.argv.iter().any(|a| a == "--fork-session");
+        assert!(
+            parent.is_none() || fork,
+            "a turn never resumes the chat itself"
+        );
+    }
+    let view = settled(&lab, 7).await;
+    assert!(matches!(view.phase, TestsPhase::Failed { .. }), "{view:#?}");
+}
+
+#[tokio::test]
+async fn a_recipe_turn_that_fails_still_lands_the_function_cases() {
+    let lab = functions_lab(vec![generate_answer()]);
+    let failing = Turn::lines(&[]).exit(1).stderr("Error: Not logged in\n");
+    let _fake = play(&lab, vec![failing], generate_answer()).await;
+    let view = generated(&lab, 7).await;
+    let TestsPhase::Failed { message } = view.phase else {
+        panic!("{view:#?}")
+    };
+    assert!(message.ends_with(": Error: Not logged in"), "{message}");
+    assert!(!lab.recipe_file(7).exists());
+    let functions = cases::view(&lab.shared, &pr(7)).await;
+    let ids: Vec<String> = of(&functions, &refresh())
+        .cases
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(ids, ["a1", "a2"]);
+}
+
+#[tokio::test]
+async fn a_function_cases_turn_that_fails_leaves_the_recipe_standing() {
+    let lab = functions_lab(vec![generate_answer()]);
+    let failing = Turn::lines(&[]).exit(1).stderr("Error: Not logged in\n");
+    let _fake = play(&lab, vec![generate_answer()], failing).await;
+    let view = generated(&lab, 7).await;
+    assert_eq!(view.phase, TestsPhase::NeedsSetup, "{view:#?}");
+    assert!(lab.recipe_file(7).exists());
+    let functions = cases::view(&lab.shared, &pr(7)).await;
+    assert!(of(&functions, &refresh()).cases.is_empty());
+}
+
+#[tokio::test]
+async fn the_usage_meter_records_the_recipe_and_the_function_cases_turns() {
+    let lab = functions_lab(vec![generate_answer()]);
+    generated(&lab, 7).await;
+    let (records, _) = clusia_store::read_usage(&lab.shared.paths).unwrap();
+    let mut origins: Vec<clusia_protocol::TurnOrigin> = records.iter().map(|r| r.origin).collect();
+    origins.sort_by_key(|o| o.label());
+    assert_eq!(
+        origins,
+        [
+            clusia_protocol::TurnOrigin::Cases,
+            clusia_protocol::TurnOrigin::Recipe
+        ]
+    );
 }
 
 #[tokio::test]
@@ -680,21 +794,14 @@ async fn write_cases_runs_one_forked_turn_and_writes_its_block() {
     assert_eq!(f.cases[2].name, "Expired token, one exchange");
     assert!(done.failed.is_none());
 
-    let calls = FakeClaude::calls(lab.fake.path());
-    let argv = &calls[1].argv;
-    let prompt = &argv[argv.iter().position(|a| a == "-p").unwrap() + 1];
-    assert!(
-        prompt.starts_with("Write more test cases for one changed function"),
-        "{prompt}"
-    );
+    let prompt = prompt_starting(&lab, "Write more test cases for one changed function");
     assert!(prompt.contains(
         "    a2 Valid token, no exchange: endpoint_status = 200, stored_token = fresh\n"
     ));
     assert!(prompt.contains(&format!("Command that runs the driver: {RUST_COMMAND}")));
-    assert_eq!(
-        states(&lab),
-        ["waiting", "running", "done", "waiting", "running", "done"]
-    );
+    let states = states(&lab);
+    assert_eq!(states.len(), 9, "{states:?}");
+    assert_eq!(states[6..], ["waiting", "running", "done"]);
 }
 
 #[tokio::test]

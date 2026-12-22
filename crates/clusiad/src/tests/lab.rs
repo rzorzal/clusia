@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clusia_core::functions::FUNCTION_CASES_TASK;
 use clusia_core::tests::{
     Approve, RunOutcome, RunnerKind, STEP_ENGINE, STEP_TESTS, StepPlace, StepState, TAIL_MAX,
     TestRun, TestScope, TestStatus, TestsPhase, TestsRecord, TestsView, Totals,
@@ -150,11 +151,14 @@ pub(super) fn lab(
     let home = tempfile::tempdir().unwrap();
     let fake = tempfile::tempdir().unwrap();
     let mut config = Config::default();
-    // A script needs a turn; a lab that plays none gets a `claude` that is not there.
+    // A script needs a turn; a lab that plays none gets a `claude` that is not there. The
+    // function cases turn starts with the recipe turn, in no fixed order: it plays the first
+    // turn too, and the others keep their order.
     config.harness.program = Some(if turns.is_empty() {
         "/nonexistent/claude".to_string()
     } else {
-        FakeClaude::install(fake.path(), Script::turns(turns))
+        let script = Script::turns(turns.clone()).route(FUNCTION_CASES_TASK, turns[0].clone());
+        FakeClaude::install(fake.path(), script)
             .display()
             .to_string()
     });

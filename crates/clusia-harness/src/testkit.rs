@@ -245,18 +245,31 @@ pub fn suggestion_block(json: serde_json::Value) -> String {
 #[derive(Debug, Clone)]
 pub struct Script {
     turns: Vec<Turn>,
+    /// Turns picked by how the prompt starts, whatever the order of the calls.
+    routes: Vec<(String, Turn)>,
 }
 
 impl Script {
     /// Every call plays `turn`.
     pub fn one(turn: Turn) -> Self {
-        Self { turns: vec![turn] }
+        Self::turns(vec![turn])
     }
 
     /// Call n plays `turns[n - 1]`; calls past the end repeat the last turn.
     pub fn turns(turns: Vec<Turn>) -> Self {
         assert!(!turns.is_empty(), "a script needs at least one turn");
-        Self { turns }
+        Self {
+            turns,
+            routes: Vec::new(),
+        }
+    }
+
+    /// Every call whose `-p` prompt starts with `prompt_start` plays `turn`, for turns that run
+    /// at the same time and so start in no fixed order. The first route that matches wins; such
+    /// a call is not counted for `turns`, which the other calls play in their own order.
+    pub fn route(mut self, prompt_start: &str, turn: Turn) -> Self {
+        self.routes.push((prompt_start.to_string(), turn));
+        self
     }
 }
 
@@ -285,7 +298,15 @@ impl FakeClaude {
     /// Writes the fake into `dir` (which must exist) and returns the path of its executable.
     pub fn install(dir: &Path, script: Script) -> PathBuf {
         fs::create_dir_all(dir.join("calls")).expect("create calls dir");
-        for (i, turn) in script.turns.iter().enumerate() {
+        fs::create_dir_all(dir.join("plays")).expect("create plays dir");
+        for (r, (start, _)) in script.routes.iter().enumerate() {
+            fs::write(dir.join(format!("route-{}.prefix", r + 1)), start).expect("write route");
+        }
+        let played = script
+            .turns
+            .iter()
+            .chain(script.routes.iter().map(|(_, t)| t));
+        for (i, turn) in played.enumerate() {
             let k = i + 1;
             let body: String = turn.lines.iter().map(|l| format!("{l}\n")).collect();
             fs::write(dir.join(format!("turn-{k}.jsonl")), body).expect("write turn lines");
@@ -332,7 +353,9 @@ impl FakeClaude {
             fs::write(dir.join(format!("turn-{k}.conf")), conf).expect("write turn conf");
         }
         let program = dir.join("claude");
-        let text = SCRIPT.replace("__TOTAL__", &script.turns.len().to_string());
+        let text = SCRIPT
+            .replace("__TOTAL__", &script.turns.len().to_string())
+            .replace("__ROUTES__", &script.routes.len().to_string());
         fs::write(&program, text).expect("write the fake");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod the fake");
         // The first run of a new executable can be slow while macOS checks it; take that
@@ -508,8 +531,6 @@ while ! mkdir "$dir/calls/$n" 2>/dev/null; do n=$((n + 1)); done
 env > "$dir/calls/$n/env"
 pwd > "$dir/calls/$n/cwd"
 echo $$ > "$dir/calls/$n/pid"
-k=$n
-[ "$k" -gt __TOTAL__ ] && k=__TOTAL__
 sid=""
 prev=""
 cfg=""
@@ -524,6 +545,23 @@ for a in "$@"; do
   if [ "$a" = "--fork-session" ]; then fork=1; fi
   prev=$a
 done
+k=""
+r=1
+while [ "$r" -le __ROUTES__ ]; do
+  pfx=$(cat "$dir/route-$r.prefix")
+  case "$prompt" in "$pfx"*) k=$((__TOTAL__ + r)); break ;; esac
+  r=$((r + 1))
+done
+if [ -z "$k" ]; then
+  # Without routes the n-th call plays the n-th turn; with them, the unrouted calls count apart.
+  m=$n
+  if [ __ROUTES__ -gt 0 ]; then
+    m=1
+    while ! mkdir "$dir/plays/$m" 2>/dev/null; do m=$((m + 1)); done
+  fi
+  k=$m
+  [ "$k" -gt __TOTAL__ ] && k=__TOTAL__
+fi
 if [ -n "$sid" ]; then
   mkdir -p "$dir/sessions"
   if [ -n "$fork" ] && [ -n "$parent" ] && [ -f "$dir/sessions/$parent" ]; then
@@ -612,6 +650,24 @@ mod tests {
             .env("FAKE_MARK", "present")
             .output()
             .expect("run the fake")
+    }
+
+    #[test]
+    fn a_routed_prompt_plays_its_own_turn_and_the_rest_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let script = Script::turns(vec![Turn::answer("first"), Turn::answer("second")])
+            .route("Write the cases", Turn::answer("cases"));
+        let program = FakeClaude::install(dir.path(), script);
+        let said = |prompt: &str| {
+            let out = run(&program, &["-p", prompt], work.path());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(said("Write the cases for f").contains("\"result\":\"cases\""));
+        assert!(said("Write the recipe").contains("\"result\":\"first\""));
+        assert!(said("Write the cases for g").contains("\"result\":\"cases\""));
+        assert!(said("Chat").contains("\"result\":\"second\""));
+        assert_eq!(FakeClaude::calls(dir.path()).len(), 4);
     }
 
     #[test]

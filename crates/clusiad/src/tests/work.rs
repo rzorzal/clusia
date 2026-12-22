@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clusia_core::cockpit::{RunSide, Sample};
+use clusia_core::functions::{FunctionBrief, FunctionCasesPromptContext};
 use clusia_core::tests::{
     Approval, Approve, EnvState, Listing, MESSAGE_MAX, PlanStep, RECIPE_CHANGED, RECIPE_FILE,
     RESULTS_MAX, RecipePromptContext, RecipeProposal, ResultsFormat, RunOutcome, RunnerKind,
@@ -359,7 +360,7 @@ pub(super) async fn generate(
     );
     super::tell(&shared, &pr).await;
 
-    let files = shared
+    let files: Vec<String> = shared
         .review_caches
         .get(&pr)
         .await
@@ -368,30 +369,87 @@ pub(super) async fn generate(
     let current = recipe_file::read_recipe(&ctx.worktree)?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let briefs = super::cases::briefs(&shared, &pr, &review.head_sha).await;
+    // A fix of the system keeps everything else as it is: the cases stay the ones there are.
+    let cases_prompt =
+        (!briefs.is_empty() && system_failure.is_none()).then(|| FunctionCasesPromptContext {
+            pr_title: review.title.clone(),
+            files: files.clone(),
+            forked: false,
+            functions: briefs.clone(),
+        });
     let prompt = RecipePromptContext {
         pr_title: review.title.clone(),
         files,
         forked: false,
         env: env.clone(),
         current,
-        cases: !briefs.is_empty(),
         functions: briefs.clone(),
         system_failure,
     };
-    let answer = match recipe_turn::run_recipe_turn(&shared, &pr, prompt, turn.clone()).await {
+    // The recipe and the cases of the changed functions are two turns that start together, so
+    // neither waits for the other, and one that fails leaves the other's answer standing.
+    let cases_turn = async {
+        match cases_prompt {
+            Some(ctx) => {
+                recipe_turn::run_function_cases_turn(&shared, &pr, ctx, turn.clone()).await
+            }
+            None => Ok(Vec::new()),
+        }
+    };
+    let (answer, function_blocks) = tokio::join!(
+        recipe_turn::run_recipe_turn(&shared, &pr, prompt, turn.clone()),
+        cases_turn
+    );
+    let function_blocks = match function_blocks {
+        Ok(blocks) => blocks,
+        Err(message) => {
+            if !turn.fired() {
+                tracing::warn!(pr = %pr, error = %message, "the function cases turn failed");
+            }
+            Vec::new()
+        }
+    };
+    let answer = match answer {
         Ok(answer) => answer,
         Err(_) if turn.fired() => return Ok(()),
-        Err(message) => return Err(message),
+        Err(message) => {
+            land_cases(
+                &shared,
+                &pr,
+                &ctx,
+                &turn,
+                &briefs,
+                &function_blocks,
+                &review.head_sha,
+            )
+            .await;
+            return Err(message);
+        }
     };
     if answer.unreadable > 0 {
         tracing::warn!(pr = %pr, unreadable = answer.unreadable, "the recipe answer held blocks that could not be read");
     }
     let near = answer.near;
-    let answer_functions = answer.functions;
     let answer_endpoints = answer.endpoints;
-    let recipe = answer
-        .recipe
-        .map_err(|reasons| format!("The agent's recipe is not valid: {}", reasons.join("; ")))?;
+    let recipe = match answer.recipe {
+        Ok(recipe) => recipe,
+        Err(reasons) => {
+            land_cases(
+                &shared,
+                &pr,
+                &ctx,
+                &turn,
+                &briefs,
+                &function_blocks,
+                &review.head_sha,
+            )
+            .await;
+            return Err(format!(
+                "The agent's recipe is not valid: {}",
+                reasons.join("; ")
+            ));
+        }
+    };
     let text = recipe.to_toml();
 
     let _guard = reviews::lock(&shared, &pr).await;
@@ -421,12 +479,12 @@ pub(super) async fn generate(
         &ctx.worktree,
         &mut record,
         &briefs,
-        &answer_functions,
+        &function_blocks,
         &review.head_sha,
         now_unix(),
     );
     if unused > 0 {
-        tracing::warn!(pr = %pr, unused, "the recipe answer held function blocks that could not be used");
+        tracing::warn!(pr = %pr, unused, "the function cases answer held blocks that could not be used");
     }
     if recipe.system.is_some() {
         let failed = super::endpoints::adopt(
@@ -447,6 +505,33 @@ pub(super) async fn generate(
     env::save(&shared, &pr, &record);
     shared.tests.with(&pr, |entry| entry.facts = None);
     Ok(())
+}
+
+/// Writes the function cases turn's blocks when the recipe turn brought no recipe to write them
+/// with: the cases stand on their own.
+async fn land_cases(
+    shared: &Arc<Shared>,
+    pr: &PrRef,
+    ctx: &Ctx,
+    turn: &Stop,
+    briefs: &[FunctionBrief],
+    blocks: &[serde_json::Value],
+    head: &str,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let _guard = reviews::lock(shared, pr).await;
+    if turn.fired() || !env::alive(shared, pr) {
+        return;
+    }
+    let mut record = env::load(shared, pr);
+    let unused =
+        super::cases::adopt_blocks(&ctx.worktree, &mut record, briefs, blocks, head, now_unix());
+    if unused > 0 {
+        tracing::warn!(pr = %pr, unused, "the function cases answer held blocks that could not be used");
+    }
+    env::save(shared, pr, &record);
 }
 
 /// Checks a `PrepareTests` against the plan the reviewer saw, and records the approval.
