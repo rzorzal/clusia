@@ -626,7 +626,9 @@ async fn nothing_launches_outside_the_process_tree() {
             "/usr/bin/open https://example.com",
             "/usr/bin/osascript -e 'return 1'",
             "/usr/bin/pbpaste",
-            "cp /usr/bin/osascript ./osa && ./osa -e 'return 1'",
+            // A copy escapes the exec rule; the AppleEvent it needs to start an app must not
+            // leave the sandbox.
+            "cp /usr/bin/osascript ./osa && ./osa -e 'tell application \"TextEdit\" to launch'",
             submit.as_str(),
         ] {
             let out = lab.run(mode, script).await;
