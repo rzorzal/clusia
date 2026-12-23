@@ -119,6 +119,7 @@
     <table>
       <thead><tr><th>Option</th><th>Environment</th><th>What it does</th></tr></thead>
       <tbody>
+        <tr><td><code>--version VERSION</code></td><td><code>CLUSIA_VERSION</code></td><td>Downloads that release, such as <code>0.1.1</code>, instead of the latest (<code>latest</code>, the default)</td></tr>
         <tr><td><code>--dry-run</code></td><td><code>CLUSIA_DRY_RUN</code></td><td>Prints every step and changes nothing</td></tr>
         <tr><td><code>--no-brew</code></td><td><code>CLUSIA_NO_BREW</code></td><td>Builds directly even when Homebrew is installed</td></tr>
         <tr><td><code>--no-open</code></td><td><code>CLUSIA_NO_OPEN</code></td><td>Does not open the app at the end</td></tr>
@@ -127,7 +128,8 @@
     </table>
   </div>
   <p>Through the pipe, pass options after <code>bash -s --</code>:</p>
-  <div class="code"><pre tabindex="0" role="region" aria-label="Command example"><code data-copy>curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --no-brew</code></pre><button class="copy" aria-label="Copy the command with an option">Copy</button></div>
+  <div class="code"><pre tabindex="0" role="region" aria-label="Command example"><code data-copy>curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --no-brew
+curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --version 0.1.1</code></pre><button class="copy" aria-label="Copy the commands with an option">Copy</button></div>
 </section>
 
 <section>

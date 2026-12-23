@@ -591,3 +591,101 @@ fn a_dry_run_shows_the_download_and_the_checksum() {
     assert!(shown.contains("com.apple.quarantine"), "{shown}");
     assert!(s.log().iter().all(|l| !l.starts_with("curl")));
 }
+
+#[test]
+fn a_version_downloads_that_release_and_installs_it() {
+    for (args, env) in [
+        (&["--version", "0.1.1"][..], &[][..]),
+        (&["--version", "v0.1.1"][..], &[][..]),
+        (&[][..], &[("CLUSIA_VERSION", "0.1.1")][..]),
+    ] {
+        let s = Sandbox::new();
+        s.release(None);
+        let release = s.release_env();
+        let mut env = env.to_vec();
+        env.push(("FAKE_RELEASE", &release));
+        let out = s.run(args, &env);
+        assert!(out.status.success(), "{}", text(&out));
+        let log = s.log();
+        let tagged = "https://github.com/rzorzal/clusia/releases/download/v0.1.1";
+        for file in ["SHA256SUMS", TARBALL] {
+            assert!(
+                log.iter()
+                    .any(|l| l.starts_with("curl ") && l.ends_with(&format!("{tagged}/{file}"))),
+                "no {file} download from v0.1.1 in {log:#?}"
+            );
+        }
+        assert!(!log.iter().any(|l| l.contains("/latest/")), "{log:#?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("release-clusia install --from ")),
+            "{log:#?}"
+        );
+    }
+}
+
+#[test]
+fn latest_is_the_default_version_and_can_be_named() {
+    let s = Sandbox::new();
+    s.release(None);
+    let release = s.release_env();
+    let out = s.run(&["--version", "latest"], &[("FAKE_RELEASE", &release)]);
+    assert!(out.status.success(), "{}", text(&out));
+    let latest = "https://github.com/rzorzal/clusia/releases/latest/download";
+    assert!(
+        s.log()
+            .iter()
+            .any(|l| l.starts_with("curl ") && l.ends_with(&format!("{latest}/{TARBALL}"))),
+        "{:#?}",
+        s.log()
+    );
+}
+
+#[test]
+fn a_version_with_no_release_stops_without_building() {
+    let s = Sandbox::new();
+    let out = s.run(&["--version", "9.9.9"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("there is no Clúsia v9.9.9 release"),
+        "{}",
+        text(&out)
+    );
+    let log = s.log();
+    assert!(
+        !log.iter().any(|l| l.starts_with("git ")
+            || l.starts_with("cargo ")
+            || l.starts_with("brew install")
+            || l.contains("install --from")),
+        "{log:#?}"
+    );
+}
+
+#[test]
+fn a_version_that_is_not_one_or_comes_with_a_source_build_is_refused() {
+    for args in [
+        &["--version", "banana"][..],
+        &["--version"][..],
+        &["--version", "0.1.1", "--from-source"][..],
+        &["--version", "0.1.1", "--ref", "main"][..],
+    ] {
+        let s = Sandbox::new();
+        let out = s.run(args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+        assert!(!text(&out).contains(" 2\n"), "{}", text(&out));
+        assert!(s.log().iter().all(|l| !l.starts_with("curl")), "{args:?}");
+    }
+}
+
+#[test]
+fn a_dry_run_shows_the_release_the_version_names() {
+    let s = Sandbox::new();
+    let out = s.run(&["--dry-run", "--version", "0.1.1"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    assert!(
+        shown.contains("https://github.com/rzorzal/clusia/releases/download/v0.1.1/SHA256SUMS"),
+        "{shown}"
+    );
+    assert!(s.log().iter().all(|l| !l.starts_with("curl")));
+}

@@ -96,6 +96,7 @@ The binaries are signed ad hoc, not with an Apple Developer ID. So that Gatekeep
 
 | Option | Environment | What it does |
 |---|---|---|
+| `--version VERSION` | `CLUSIA_VERSION` | Downloads that release, such as `0.1.1`, instead of the latest (`latest`, the default) |
 | `--dry-run` | `CLUSIA_DRY_RUN` | Prints every step and changes nothing |
 | `--from-source` | `CLUSIA_FROM_SOURCE` | Builds from source instead of downloading the release |
 | `--no-brew` | `CLUSIA_NO_BREW` | Builds from source directly, even when Homebrew is installed |
@@ -106,6 +107,7 @@ Through the pipe, pass options after `bash -s --`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --no-brew
+curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh | bash -s -- --version 0.1.1
 ```
 
 **Homebrew by hand:** the formula installs the release binaries (add `--HEAD` to build `main` instead), then `clusia install` finishes the job:
