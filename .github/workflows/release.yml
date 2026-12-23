@@ -4,8 +4,8 @@ name: Release
 # universal binaries, signs them ad hoc (there is no Apple Developer ID) and attaches
 # `clusia-macos-universal.tar.gz` and `SHA256SUMS` to a draft release. Publishing the draft
 # makes it the release `install.sh` downloads, and updates the Homebrew tap when the
-# HOMEBREW_TAP_TOKEN secret is set. Run by hand on main, it only builds: a check that the
-# release build works, and a cache that later tag builds start from.
+# HOMEBREW_TAP_TOKEN secret is set. Run by hand on main, it builds and packs but releases
+# nothing: a check that the release build works, and a cache that later tag builds start from.
 on:
   push:
     tags: ['v*']
@@ -44,40 +44,10 @@ jobs:
 
   build:
     needs: version
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    # Both targets build on Apple silicon; x86_64 is cross-compiled with the same SDK.
+    # One runner builds both targets and packs them: x86_64 is cross-compiled on Apple silicon
+    # with the same SDK, and a single macOS runner is much easier to get than two.
     runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install pinned toolchain
-        run: |
-          rustup toolchain install
-          rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-      - name: Build
-        run: >
-          cargo build --release --locked --target ${{ matrix.target }}
-          -p clusia -p clusiad -p clusia-app -p clusia-tray
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bin-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/clusia
-            target/${{ matrix.target }}/release/clusiad
-            target/${{ matrix.target }}/release/clusia-app
-            target/${{ matrix.target }}/release/clusia-tray
-          if-no-files-found: error
-          retention-days: 7
-
-  package:
-    needs: [version, build]
-    if: github.ref_type == 'tag'
-    runs-on: macos-15
+    timeout-minutes: 120
     permissions:
       contents: write
     env:
@@ -86,17 +56,27 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: bins
+          key: release-universal
+      - name: Build
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" \
+              -p clusia -p clusiad -p clusia-app -p clusia-tray
+          done
       - name: Universal binaries, signed ad hoc
         run: |
           dir="clusia-$VERSION"
           mkdir -p "pkg/$dir"
           for name in clusia clusiad clusia-app clusia-tray; do
             lipo -create \
-              "bins/bin-aarch64-apple-darwin/$name" \
-              "bins/bin-x86_64-apple-darwin/$name" \
+              "target/aarch64-apple-darwin/release/$name" \
+              "target/x86_64-apple-darwin/release/$name" \
               -output "pkg/$dir/$name"
             chmod 755 "pkg/$dir/$name"
             codesign -s - --force "pkg/$dir/$name"
@@ -116,6 +96,7 @@ jobs:
           shasum -a 256 "$TARBALL" > SHA256SUMS
           cat SHA256SUMS
       - name: Draft release
+        if: github.ref_type == 'tag'
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TARBALL" SHA256SUMS --clobber
