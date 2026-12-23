@@ -4,8 +4,8 @@ class Clusia < Formula
   # The release workflow's universal (arm64 + x86_64) binaries, signed ad hoc. A formula, not a
   # cask: Homebrew quarantines only cask downloads, so these run without a Gatekeeper prompt.
   # scripts/bump-formula.sh writes the version and the checksum after each release.
-  url "https://github.com/rzorzal/clusia/releases/download/v0.1.0/clusia-macos-universal.tar.gz"
-  version "0.1.0"
+  url "https://github.com/rzorzal/clusia/releases/download/v0.1.1/clusia-macos-universal.tar.gz"
+  version "0.1.1"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "Apache-2.0"
 

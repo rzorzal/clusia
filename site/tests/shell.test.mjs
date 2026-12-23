@@ -91,11 +91,12 @@ test('install.html walks through the README install facts', () => {
   for (const heading of ['What the script does', 'Requirements', 'Options', 'Homebrew by hand', 'Read the script first', 'From a clone', 'Updating', 'Uninstall']) {
     assert.match(main, new RegExp(`<h2[^>]*>${heading}</h2>`), heading);
   }
-  for (const [flag, env] of [['--dry-run', 'CLUSIA_DRY_RUN'], ['--no-brew', 'CLUSIA_NO_BREW'], ['--no-open', 'CLUSIA_NO_OPEN'], ['--ref REF', 'CLUSIA_REF']]) {
+  for (const [flag, env] of [['--version VERSION', 'CLUSIA_VERSION'], ['--dry-run', 'CLUSIA_DRY_RUN'], ['--no-brew', 'CLUSIA_NO_BREW'], ['--no-open', 'CLUSIA_NO_OPEN'], ['--ref REF', 'CLUSIA_REF']]) {
     assert.match(main, new RegExp(`<td><code>${flag}</code></td>\\s*<td><code>${env}</code></td>`), flag);
   }
   for (const cmd of [
     `${INSTALL} -s -- --no-brew`,
+    `${INSTALL} -s -- --version 0.1.1`,
     'brew install --HEAD rzorzal/clusia/clusia',
     'clusia install --from &quot;$(brew --prefix clusia)/libexec/bin&quot;',
     'curl -fsSL https://raw.githubusercontent.com/rzorzal/clusia/main/install.sh -o install.sh',
